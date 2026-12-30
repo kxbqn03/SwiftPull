@@ -473,8 +473,10 @@ impl SwiftPullApp {
 
         // Start 250ms polling task on GPUI's executor to sync AppSnapshot, System Tray commands, and Clipboard Monitor.
         let ctrl_poll = controller.clone();
+        let initial_wake_seq = snapshot.incoming_wake_seq;
         cx.spawn_in(window, async move |this, cx| {
             let mut last_ver = 0u64;
+            let mut last_wake_seq = initial_wake_seq;
             let mut ticks = 0u64;
             loop {
                 cx.background_executor()
@@ -492,6 +494,22 @@ impl SwiftPullApp {
                         last_ver = cur_ver;
                         app.snapshot = ctrl_poll.snapshot();
                         dirty = true;
+                        if app.snapshot.incoming_wake_seq > last_wake_seq {
+                            last_wake_seq = app.snapshot.incoming_wake_seq;
+                            let fname = app
+                                .snapshot
+                                .last_incoming_filename
+                                .clone()
+                                .unwrap_or_else(|| "新下载任务".to_string());
+                            app.switch_page(Page::Downloads, cx);
+                            app.notify_msg(
+                                format!("已接管外部/浏览器下载: {fname}"),
+                                false,
+                                cx,
+                            );
+                            crate::tray_win::restore_main_window();
+                            window.activate_window();
+                        }
                     }
                     if let Some(t) = &app.toast {
                         if Instant::now() >= t.expires_at {

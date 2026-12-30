@@ -5,11 +5,21 @@ const DEFAULT_CFG = {
 };
 
 let currentTab = null;
+let currentEndpoint = DEFAULT_CFG.endpoint;
 
 function setStatus(msg, isError = false) {
   const el = document.getElementById("status");
   el.textContent = msg;
   el.className = isError ? "err" : "";
+}
+
+function fmtBytes(b) {
+  if (!b || b <= 0) return "0 B";
+  const mb = b / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(0)} KB`;
+  return `${b} B`;
 }
 
 function getBaseUrl(endpoint) {
@@ -34,6 +44,38 @@ async function checkHealth(endpoint) {
   pill.textContent = "● 未启动 SwiftPull";
   pill.className = "pill err";
   return false;
+}
+
+async function refreshRecentTasks(endpoint) {
+  const box = document.getElementById("taskList");
+  try {
+    const resp = await fetch(`${getBaseUrl(endpoint)}/api/v1/tasks`);
+    if (!resp.ok) return;
+    const json = await resp.json();
+    const list = (json.data || []).slice(0, 3);
+    if (!list.length) {
+      box.innerHTML = `<div class="hint" style="margin-top:0;">暂无下载任务</div>`;
+      return;
+    }
+    box.innerHTML = "";
+    for (const t of list) {
+      const dl = t.progress?.downloaded || 0;
+      const tot = t.meta?.res?.size || 0;
+      const spd = t.progress?.speed || 0;
+      const pct = tot > 0 ? Math.min(100, Math.round((dl / tot) * 100)) : (t.status === "已完成" ? 100 : 0);
+      const item = document.createElement("div");
+      item.className = "task-item";
+      item.innerHTML =
+        `<div class="task-top"><span class="task-name"></span><span style="flex-shrink:0;color:${t.status === "已完成" ? "#4ade80" : "#38bdf8"}"></span></div>` +
+        `<div class="bar-bg"><div class="bar-fg" style="width:${pct}%"></div></div>` +
+        `<div class="task-meta"><span></span><span></span></div>`;
+      item.querySelector(".task-name").textContent = t.name || t.id;
+      item.querySelectorAll(".task-top span")[1].textContent = `${t.status} ${pct}%`;
+      item.querySelectorAll(".task-meta span")[0].textContent = tot > 0 ? `${fmtBytes(dl)} / ${fmtBytes(tot)}` : fmtBytes(dl);
+      item.querySelectorAll(".task-meta span")[1].textContent = spd > 0 ? `${fmtBytes(spd)}/s` : "";
+      box.appendChild(item);
+    }
+  } catch (_) {}
 }
 
 async function pushTask(url, title, mode = "video") {
@@ -64,6 +106,7 @@ async function pushTask(url, title, mode = "video") {
   if (!resp.ok || json.code !== 0) {
     throw new Error(json.msg || `HTTP ${resp.status}`);
   }
+  refreshRecentTasks(endpoint);
   return json;
 }
 
@@ -74,10 +117,13 @@ function cleanPageTitle(raw) {
 }
 
 chrome.storage.local.get(DEFAULT_CFG, (cfg) => {
+  currentEndpoint = cfg.endpoint || DEFAULT_CFG.endpoint;
   document.getElementById("enabled").checked = !!cfg.enabled;
-  document.getElementById("endpoint").value = cfg.endpoint;
+  document.getElementById("endpoint").value = currentEndpoint;
   document.getElementById("minSizeMb").value = cfg.minSizeMb;
-  checkHealth(cfg.endpoint);
+  checkHealth(currentEndpoint);
+  refreshRecentTasks(currentEndpoint);
+  setInterval(() => refreshRecentTasks(currentEndpoint), 1500);
 });
 
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -106,7 +152,7 @@ document.getElementById("dlVideo").addEventListener("click", async () => {
   setStatus("正在推送视频到 SwiftPull...");
   try {
     await pushTask(currentTab.url, cleanPageTitle(currentTab.title), "video");
-    setStatus("已推送！请切回 SwiftPull「下载任务」查看进度");
+    setStatus("已推送！SwiftPull 桌面窗口已自动唤起");
   } catch (e) {
     setStatus(`推送失败（请确认 SwiftPull 已启动）: ${e.message}`, true);
   }
@@ -117,7 +163,7 @@ document.getElementById("dlAudio").addEventListener("click", async () => {
   setStatus("正在推送 MP3 音频提取任务...");
   try {
     await pushTask(currentTab.url, cleanPageTitle(currentTab.title), "audio");
-    setStatus("已推送 MP3 任务！请在 SwiftPull「下载任务」查看");
+    setStatus("已推送 MP3 任务！SwiftPull 窗口已唤起");
   } catch (e) {
     setStatus(`推送失败（请确认 SwiftPull 已启动）: ${e.message}`, true);
   }
@@ -146,8 +192,10 @@ document.getElementById("save").addEventListener("click", () => {
     endpoint: document.getElementById("endpoint").value.trim() || DEFAULT_CFG.endpoint,
     minSizeMb: Math.max(0, parseInt(document.getElementById("minSizeMb").value, 10) || 0)
   };
+  currentEndpoint = next.endpoint;
   chrome.storage.local.set(next, () => {
     setStatus("配置已保存，立即生效");
     checkHealth(next.endpoint);
+    refreshRecentTasks(next.endpoint);
   });
 });

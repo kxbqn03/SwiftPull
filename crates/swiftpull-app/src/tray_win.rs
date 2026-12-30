@@ -36,6 +36,11 @@ mod win {
     const LR_DEFAULTSIZE: u32 = 0x0040;
     const SW_RESTORE: i32 = 9;
     const SW_SHOW: i32 = 5;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
 
     const CMD_SHOW: usize = 1001;
     const CMD_MINI: usize = 1002;
@@ -117,6 +122,15 @@ mod win {
         fn TranslateMessage(lpMsg: *const MSG) -> i32;
         fn DispatchMessageW(lpMsg: *const MSG) -> isize;
         fn PostQuitMessage(exitCode: i32);
+        fn SetWindowPos(
+            hWnd: isize,
+            hWndInsertAfter: isize,
+            X: i32,
+            Y: i32,
+            cx: i32,
+            cy: i32,
+            uFlags: u32,
+        ) -> i32;
         fn LoadImageW(
             hInst: isize,
             name: *const u16,
@@ -320,6 +334,9 @@ mod win {
             if hwnd != 0 {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
                 SetForegroundWindow(hwnd);
             }
         }

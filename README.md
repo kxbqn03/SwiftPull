@@ -27,11 +27,12 @@
 
 ## 下载打包版本（Releases）
 
-前往 [GitHub Releases](https://github.com/kxbqn03/SwiftPull/releases/latest) 下载开箱即用的 Windows x64 便携版压缩包（`SwiftPull-v0.3.4-windows-x64.zip` 及 `.sha256` 校验文件）：
+前往 [GitHub Releases](https://github.com/kxbqn03/SwiftPull/releases/latest) 下载开箱即用的 Windows x64 便携版压缩包（`SwiftPull-v0.3.5-windows-x64.zip` 及 `.sha256` 校验文件）：
 
 - 内置 `SwiftPull.exe`（Release 优化编译，无控制台黑框，内嵌液态玻璃图标）、`engines/aria2c.exe`、`engines/gopeed-web.exe` 与 `extensions/swiftpull-browser-ext/` 浏览器伴侣扩展。
 - 解压后双击 `SwiftPull.exe` 即可使用。
 - 内置 **GitHub Releases 在线自动更新**：启动时静默检测新版本，发现更新后可在「系统设置」页一键下载、校验 SHA-256 并自动覆盖重启。
+- **v0.3.5 浏览器接管即时弹窗与自动唤起桌面窗口**：Chrome / Edge 扩展接管大文件或视频下载时，立即在**当前网页右上角弹出苹果液态玻璃实时浮窗 + 扩展图标绿色角标**（不受 Windows 专注助手静默通知影响），同时**自动把隐藏/托盘中的 SwiftPull 主窗口唤起置前并切至「下载任务」**，扩展弹窗内实时同步展示最近 3 条任务的进度条与网速！
 - **v0.3.4 浏览器伴侣扩展体验大升级**：Chrome / Edge 扩展全面升级液态玻璃弹窗与专属图标，新增 **「一键下载当前页视频 (1080P H.264)」「仅提取 MP3」「手动粘贴直发」「实时连接状态灯」** 与 **网页右键菜单直发下载**；客户端 `submit_task` 与 RPC 接口自动识别 B站 / 抖音 / YouTube 网页链接并直接走无水印直链或 H.264+AAC 混流下载。
 - **v0.3.3 抖音免 Cookie 1080P 无水印高速直下 & 浏览器扩展一键安装**：支持直接粘贴整段抖音分享口令（如 `7.92 复制打开抖音... https://v.douyin.com/...`），自动剥离口令文字、绕过 `yt-dlp` Cookie 限制，纯 Rust 解析 1080P / 720P 无水印 H.264+AAC MP4 直链与高清封面并满速多线程下载；重构「接入与生态中心」卡片布局彻底消除右侧按钮/文字截断，新增 **一键安装到 Edge / Chrome** 快捷引导按钮。
 - **v0.3.2 视频播放兼容性修复**：修复 Bilibili / YouTube 默认选中 `AV1/HEVC` 导致 Windows 自带播放器「有声无画」的问题——默认最高画质与 1080P 预设改为优先 **H.264 (`avc1`) + AAC (`mp4a`)** 全设备通用兼容流，同时保留「原画极限 (含 AV1/HEVC)」选项；混流/转码任务强制校验 `ffmpeg.exe` 就绪，杜绝产出未合并的分离 `.f*.mp4` / `.f*.m4a` 文件。

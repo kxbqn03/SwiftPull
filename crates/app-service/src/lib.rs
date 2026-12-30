@@ -39,6 +39,8 @@ pub struct AppSnapshot {
     pub game_mode_active: bool,
     pub stats: DownloadStats,
     pub remote_drop_url: Option<String>,
+    pub incoming_wake_seq: u64,
+    pub last_incoming_filename: Option<String>,
     pub config: AppConfig,
     pub version: u64,
 }
@@ -91,6 +93,8 @@ struct ControllerState {
     game_mode_active: bool,
     manual_game_mode: bool,
     wake_lock_active: bool,
+    incoming_wake_seq: u64,
+    last_incoming_filename: Option<String>,
     version: u64,
 }
 
@@ -199,6 +203,8 @@ impl AppController {
             game_mode_active: false,
             manual_game_mode: false,
             wake_lock_active: false,
+            incoming_wake_seq: 0,
+            last_incoming_filename: None,
             version: 1,
         }));
 
@@ -315,6 +321,8 @@ impl AppController {
             game_mode_active: st.game_mode_active,
             stats,
             remote_drop_url,
+            incoming_wake_seq: st.incoming_wake_seq,
+            last_incoming_filename: st.last_incoming_filename.clone(),
             config: st.config.clone(),
             version: st.version,
         }
@@ -2950,6 +2958,8 @@ impl RpcHost for AppController {
     fn record_push_log(&self, entry: IncomingPushLog) {
         let _ = self.storage.append_push_log(&entry);
         let mut st = self.state.write();
+        st.last_incoming_filename = Some(entry.filename.clone());
+        st.incoming_wake_seq = st.incoming_wake_seq.wrapping_add(1);
         st.push_logs.insert(0, entry);
         if st.push_logs.len() > 100 {
             st.push_logs.truncate(100);

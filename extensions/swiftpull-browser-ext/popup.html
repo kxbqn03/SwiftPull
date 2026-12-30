@@ -6,7 +6,7 @@
   <style>
     * { box-sizing: border-box; }
     body {
-      width: 340px;
+      width: 350px;
       margin: 0;
       padding: 14px;
       font-family: "Microsoft YaHei UI", system-ui, sans-serif;
@@ -17,24 +17,11 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 12px;
+      margin-bottom: 10px;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .brand img {
-      width: 26px;
-      height: 26px;
-      border-radius: 7px;
-    }
-    .brand h3 {
-      margin: 0;
-      font-size: 14px;
-      font-weight: 600;
-      color: #f8fafc;
-    }
+    .brand { display: flex; align-items: center; gap: 8px; }
+    .brand img { width: 26px; height: 26px; border-radius: 7px; }
+    .brand h3 { margin: 0; font-size: 14px; font-weight: 600; color: #f8fafc; }
     .pill {
       font-size: 11px;
       padding: 2px 8px;
@@ -50,102 +37,33 @@
       border: 1px solid rgba(148, 163, 184, 0.16);
       border-radius: 10px;
       padding: 10px 12px;
-      margin-bottom: 10px;
+      margin-bottom: 9px;
     }
-    .card-title {
-      font-size: 12px;
-      font-weight: 600;
-      color: #94a3b8;
-      margin-bottom: 6px;
-    }
-    .page-name {
-      font-size: 12.5px;
-      font-weight: 600;
-      color: #f1f5f9;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      margin-bottom: 3px;
-    }
-    .page-url {
-      font-size: 11px;
-      color: #64748b;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      margin-bottom: 8px;
-    }
-    .btn-row {
-      display: flex;
-      gap: 6px;
-    }
-    button {
-      border: 0;
-      border-radius: 8px;
-      padding: 8px 10px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: opacity 0.15s;
-    }
+    .card-title { font-size: 11.5px; font-weight: 600; color: #94a3b8; margin-bottom: 6px; }
+    .page-name { font-size: 12.5px; font-weight: 600; color: #f1f5f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 2px; }
+    .page-url { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 8px; }
+    .btn-row { display: flex; gap: 6px; }
+    button { border: 0; border-radius: 8px; padding: 7px 10px; font-size: 12px; font-weight: 600; cursor: pointer; transition: opacity 0.15s; }
     button:hover { opacity: 0.9; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .btn-primary {
-      flex: 1;
-      background: linear-gradient(135deg, #0284c7, #2563eb);
-      color: #fff;
-    }
-    .btn-outline {
-      background: rgba(51, 65, 85, 0.8);
-      color: #e2e8f0;
-      border: 1px solid rgba(148, 163, 184, 0.25);
-    }
-    .manual-row {
-      display: flex;
-      gap: 6px;
-      margin-top: 6px;
-    }
+    .btn-primary { flex: 1; background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; }
+    .btn-outline { background: rgba(51, 65, 85, 0.8); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.25); }
+    .manual-row { display: flex; gap: 6px; margin-top: 4px; }
     input[type="text"], input[type="number"] {
-      width: 100%;
-      padding: 6px 8px;
-      border-radius: 7px;
-      border: 1px solid #334155;
-      background: #0f172a;
-      color: #f8fafc;
-      font-size: 12px;
+      width: 100%; padding: 6px 8px; border-radius: 7px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; font-size: 12px;
     }
-    .row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 12px;
-      margin-top: 6px;
-    }
-    label {
-      display: block;
-      font-size: 11px;
-      color: #94a3b8;
-      margin-top: 8px;
-      margin-bottom: 3px;
-    }
-    details summary {
-      font-size: 12px;
-      color: #94a3b8;
-      cursor: pointer;
-      user-select: none;
-    }
-    .hint {
-      font-size: 11px;
-      color: #64748b;
-      margin-top: 6px;
-      line-height: 1.45;
-    }
-    #status {
-      margin-top: 8px;
-      font-size: 12px;
-      min-height: 16px;
-      color: #34d399;
-    }
+    .row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
+    label { display: block; font-size: 11px; color: #94a3b8; margin-top: 8px; margin-bottom: 3px; }
+    details summary { font-size: 12px; color: #94a3b8; cursor: pointer; user-select: none; }
+    .hint { font-size: 11px; color: #64748b; margin-top: 5px; line-height: 1.4; }
+    .task-item { padding: 6px 0; border-top: 1px solid rgba(148, 163, 184, 0.1); }
+    .task-item:first-child { border-top: 0; padding-top: 0; }
+    .task-top { display: flex; justify-content: space-between; gap: 6px; font-size: 11.5px; }
+    .task-name { font-weight: 600; color: #e2e8f0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .task-meta { font-size: 10.5px; color: #94a3b8; margin-top: 2px; display: flex; justify-content: space-between; }
+    .bar-bg { height: 4px; border-radius: 99px; background: rgba(148, 163, 184, 0.18); margin-top: 4px; overflow: hidden; }
+    .bar-fg { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #0ea5e9, #22c55e); }
+    #status { margin-top: 6px; font-size: 12px; min-height: 16px; color: #34d399; }
     #status.err { color: #f87171; }
   </style>
 </head>
@@ -166,7 +84,11 @@
       <button id="dlVideo" class="btn-primary">一键下载当前页视频</button>
       <button id="dlAudio" class="btn-outline">仅提取 MP3</button>
     </div>
-    <div class="hint">也可在网页任意链接或空白处点击鼠标右键，选择「使用 SwiftPull 下载」。</div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">最近任务（实时同步 SwiftPull）</div>
+    <div id="taskList"><div class="hint" style="margin-top:0;">暂无任务</div></div>
   </div>
 
   <div class="card">
@@ -178,11 +100,11 @@
   </div>
 
   <div class="card">
-    <div class="row" style="margin-top:0;">
+    <div class="row">
       <span>自动接管浏览器大文件下载</span>
       <input id="enabled" type="checkbox" />
     </div>
-    <div class="hint">在网页点击安装包 / 压缩包 / 网盘直链（≥设定大小）时自动转交 SwiftPull 多线程加速。</div>
+    <div class="hint">点击网页下载链接（≥设定大小）时自动转交 SwiftPull 并在网页右上角弹出提示 + 唤起桌面窗口。</div>
     <details style="margin-top:8px;">
       <summary>高级接管设置</summary>
       <label>SwiftPull 本地接口</label>
