@@ -2352,7 +2352,26 @@ impl AppController {
                     "首次合并音视频/转码，正在静默拉取内置 FFmpeg（仅首次）...",
                     TaskStatus::Probing,
                 );
-                sidecars.ensure_ffmpeg_dir(&cfg).await.ok()
+                match sidecars.ensure_ffmpeg_dir(&cfg).await {
+                    Ok(dir) => Some(dir),
+                    Err(e) => {
+                        media_cancels.lock().remove(&task_id);
+                        task.status = TaskStatus::Failed;
+                        task.speed_bps = 0;
+                        task.disk_write_bps = 0;
+                        task.error = Some(format!(
+                            "合并音视频需要 FFmpeg，但自动拉取失败（请检查网络或代理后重试）: {e}"
+                        ));
+                        task.updated_at = Utc::now();
+                        let _ = storage.upsert_task(&task);
+                        let mut st = state.write();
+                        st.tasks.insert(task_id.clone(), task);
+                        st.version = st.version.wrapping_add(1);
+                        drop(st);
+                        queue_notify.notify_one();
+                        return;
+                    }
+                }
             } else {
                 None
             };

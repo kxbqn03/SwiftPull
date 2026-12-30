@@ -259,7 +259,7 @@ fn render_video_tab(
                         let fext = fmt.ext.clone();
                         let u = url_for_dl.clone();
                         let t = title_for_dl.clone();
-                        let is_preset = idx < 3;
+                        let is_preset = idx < 4;
                         theme_glass::glass_row(dark, mat)
                             .items_center()
                             .justify_between()

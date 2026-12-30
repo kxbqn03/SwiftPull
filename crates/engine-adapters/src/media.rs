@@ -140,28 +140,40 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
 
     let mut formats = vec![
         MediaFormatItem {
-            format_id: "bestvideo+bestaudio/best".to_string(),
+            format_id: "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[ext=mp4][vcodec!^=av01][vcodec!^=hev1][vcodec!^=hvc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string(),
             ext: "mp4".to_string(),
-            resolution: "最高画质 (自动合并)".to_string(),
+            resolution: "最高画质 (通用 H.264)".to_string(),
             filesize: None,
-            vcodec: "auto".to_string(),
-            acodec: "auto".to_string(),
-            note: "自动挑选最高视频轨 + 最高音频轨并混流 MP4".to_string(),
+            vcodec: "avc1".to_string(),
+            acodec: "mp4a".to_string(),
+            note: "优先 H.264+AAC 自动混流，Windows 自带播放器/手机/微信直接可播".to_string(),
             fps: None,
             tbr_kbps: None,
-            stream_kind: "推荐 · 音视频合一".to_string(),
+            stream_kind: "推荐 · 全设备兼容".to_string(),
         },
         MediaFormatItem {
-            format_id: "bestvideo[height<=1080]+bestaudio/best[height<=1080]".to_string(),
+            format_id: "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]".to_string(),
             ext: "mp4".to_string(),
-            resolution: "1080P 全高清".to_string(),
+            resolution: "1080P 全高清 (H.264)".to_string(),
+            filesize: None,
+            vcodec: "avc1".to_string(),
+            acodec: "mp4a".to_string(),
+            note: "均衡画质与体积，H.264+AAC 自动混流 MP4".to_string(),
+            fps: None,
+            tbr_kbps: None,
+            stream_kind: "均衡 · 全设备兼容".to_string(),
+        },
+        MediaFormatItem {
+            format_id: "bestvideo+bestaudio/best".to_string(),
+            ext: "mp4".to_string(),
+            resolution: "原画极限 (含 AV1/HEVC)".to_string(),
             filesize: None,
             vcodec: "auto".to_string(),
             acodec: "auto".to_string(),
-            note: "均衡画质与体积，自动混流 MP4".to_string(),
+            note: "可能为 AV1/HEVC 编码，适合 PotPlayer / VLC 等专业播放器".to_string(),
             fps: None,
             tbr_kbps: None,
-            stream_kind: "均衡 · 音视频合一".to_string(),
+            stream_kind: "高压缩 · 需专业播放器".to_string(),
         },
         MediaFormatItem {
             format_id: "bestaudio/best".to_string(),
@@ -257,7 +269,13 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
 
             let mut details = Vec::new();
             if !vc_short.is_empty() {
-                details.push(vc_short);
+                if vc_short == "AV1" || vc_short == "HEVC" {
+                    details.push(format!("{vc_short}(需PotPlayer/VLC)"));
+                } else if vc_short == "H.264" {
+                    details.push("H.264(通用兼容)".to_string());
+                } else {
+                    details.push(vc_short);
+                }
             }
             if !ac_short.is_empty() {
                 details.push(ac_short);
@@ -272,7 +290,7 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
                 details.push(raw_note.to_string());
             }
             let effective_fid = if has_video && !has_audio {
-                format!("{fid}+bestaudio/best")
+                format!("{fid}+bestaudio[acodec^=mp4a]/{fid}+bestaudio/best")
             } else {
                 fid
             };
@@ -840,10 +858,10 @@ mod tests {
         assert_eq!(res.upload_date.as_deref(), Some("2026-12-30"));
         assert_eq!(res.view_count, Some(54321));
         assert!(res.description.as_deref().unwrap_or("").contains("Line 1 Line 2"));
-        // Deduplicated 137 + 137-dup -> 3 presets + 1 video + 1 audio = 5
-        assert_eq!(res.formats.len(), 5);
+        // Deduplicated 137 + 137-dup -> 4 presets + 1 video + 1 audio = 6
+        assert_eq!(res.formats.len(), 6);
         let f137 = res.formats.iter().find(|f| f.format_id.starts_with("137")).unwrap();
-        assert_eq!(f137.format_id, "137+bestaudio/best");
+        assert_eq!(f137.format_id, "137+bestaudio[acodec^=mp4a]/137+bestaudio/best");
         assert_eq!(f137.stream_kind, "仅视频(自动混音)");
         assert!(f137.note.contains("H.264"));
         assert!(f137.note.contains("60fps"));
