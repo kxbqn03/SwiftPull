@@ -5,7 +5,10 @@ use core_model::{
     AppResult, HashSpec, NetdiskEntry, ResolvedFile, SourceOrigin, SwiftPullError,
     infer_filename_from_url,
 };
-use engine_native::{build_header_map, build_http_client, probe_url};
+use engine_native::{
+    build_header_map, build_http_client, build_routes, detect_configured_windows_proxy,
+    is_domestic_direct_host, probe_routes, probe_url,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -173,7 +176,18 @@ pub async fn smart_resolve(
         for (k, v) in extra_headers {
             snippet.headers.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        if let Ok(client) = build_http_client(proxy_url) {
+        let eff_proxy = proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                if is_domestic_direct_host(&snippet.url) {
+                    None
+                } else {
+                    detect_configured_windows_proxy()
+                }
+            });
+        if let Ok(client) = build_http_client(eff_proxy.as_deref()) {
             let cancel = CancellationToken::new();
             let hmap = build_header_map(&snippet.headers);
             if let Ok(probe) = probe_url(&client, &snippet.url, &hmap, &cancel).await {
@@ -210,7 +224,18 @@ pub async fn smart_resolve(
         Vec::new()
     };
 
-    let client = build_http_client(proxy_url)?;
+    let effective_proxy = proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if is_domestic_direct_host(trimmed) {
+                None
+            } else {
+                detect_configured_windows_proxy()
+            }
+        });
+
     let hmap = build_header_map(&headers);
     let cancel = CancellationToken::new();
 
@@ -218,7 +243,20 @@ pub async fn smart_resolve(
     let mut size = None;
     let mut range_supported = None;
 
-    if let Ok(probe) = probe_url(&client, trimmed, &hmap, &cancel).await {
+    let probe_res = match build_routes(trimmed, &mirror_urls, effective_proxy.as_deref()) {
+        Ok(routes) => probe_routes(&routes, &hmap, &cancel)
+            .await
+            .map(|(_, p)| p),
+        Err(e) => Err(e),
+    };
+    let final_probe = match probe_res {
+        Ok(p) => Ok(p),
+        Err(_) => {
+            let client = build_http_client(effective_proxy.as_deref())?;
+            probe_url(&client, trimmed, &hmap, &cancel).await
+        }
+    };
+    if let Ok(probe) = final_probe {
         size = probe.total_bytes;
         range_supported = Some(probe.range_supported);
         if let Some(name) = probe.filename {
@@ -228,7 +266,9 @@ pub async fn smart_resolve(
 
     let mut expected_hash = None;
     if is_gh {
-        expected_hash = try_fetch_github_latest_yml_sha512(trimmed, &filename, proxy_url).await;
+        expected_hash =
+            try_fetch_github_latest_yml_sha512(trimmed, &filename, effective_proxy.as_deref())
+                .await;
     }
 
     Ok(ResolvedFile {

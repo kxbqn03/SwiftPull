@@ -70,6 +70,7 @@ pub struct AppController {
     sidecars: SidecarManager,
     state: Arc<RwLock<ControllerState>>,
     rpc_handle: Arc<RwLock<Option<RpcServerHandle>>>,
+    poll_stop_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl AppController {
@@ -175,6 +176,7 @@ impl AppController {
             initial_cookies.insert(SECRET_BAIDU_COOKIE.to_string(), bd);
         }
 
+        let (poll_stop_tx, poll_stop_rx) = tokio::sync::watch::channel(false);
         let controller = Self {
             rt,
             storage,
@@ -185,12 +187,14 @@ impl AppController {
             sidecars,
             state,
             rpc_handle: Arc::new(RwLock::new(None)),
+            poll_stop_tx,
         };
 
         if config.rpc_enabled {
             controller.restart_rpc_server();
         }
         controller.auto_start_installed_sidecars();
+        controller.start_external_progress_poller(poll_stop_rx);
         controller.refresh_health_async();
 
         Ok(controller)
@@ -343,7 +347,13 @@ impl AppController {
     pub fn submit_task(&self, mut req: DownloadRequest) -> AppResult<TaskId> {
         let cfg = self.config();
         if req.proxy.is_none() {
-            req.proxy = cfg.proxy_url.clone();
+            req.proxy = cfg.proxy_url.clone().or_else(|| {
+                if engine_native::is_domestic_direct_host(&req.url) {
+                    None
+                } else {
+                    engine_native::detect_configured_windows_proxy()
+                }
+            });
         }
         if req.save_dir.as_os_str().is_empty() {
             req.save_dir = cfg.default_save_dir.clone();
@@ -373,7 +383,14 @@ impl AppController {
             self.rt.spawn(async move {
                 match dispatch_external(&cfg, &req).await {
                     Ok(res) => {
-                        task.status = TaskStatus::DispatchedExternal;
+                        task.status = if matches!(
+                            task.backend,
+                            BackendKind::Aria2 | BackendKind::Motrix | BackendKind::Gopeed
+                        ) {
+                            TaskStatus::Downloading
+                        } else {
+                            TaskStatus::DispatchedExternal
+                        };
                         task.external_gid = Some(res.external_gid);
                         task.error = Some(res.message);
                     }
@@ -434,7 +451,13 @@ impl AppController {
                 task.origin = core_model::SourceOrigin::GitHubParser;
             }
         }
-        task.proxy = cfg.proxy_url.clone();
+        task.proxy = cfg.proxy_url.clone().or_else(|| {
+            if engine_native::is_domestic_direct_host(&task.url) {
+                None
+            } else {
+                engine_native::detect_configured_windows_proxy()
+            }
+        });
         if task.backend == BackendKind::Native {
             task.threads = cfg.default_threads.clamp(1, core_model::MAX_THREADS);
             task.status = TaskStatus::Queued;
@@ -454,12 +477,26 @@ impl AppController {
                     _ => Err(core_model::SwiftPullError::InvalidInput("manual".into())),
                 };
                 if res.is_ok() {
+                    task.status = TaskStatus::Downloading;
+                    task.error = None;
+                    task.updated_at = Utc::now();
+                    let _ = storage.upsert_task(&task);
+                    let mut st = state.write();
+                    st.tasks.insert(task.id.clone(), task);
+                    st.version = st.version.wrapping_add(1);
                     return;
                 }
             }
             match dispatch_external(&cfg, &req).await {
                 Ok(res) => {
-                    task.status = TaskStatus::DispatchedExternal;
+                    task.status = if matches!(
+                        task.backend,
+                        BackendKind::Aria2 | BackendKind::Motrix | BackendKind::Gopeed
+                    ) {
+                        TaskStatus::Downloading
+                    } else {
+                        TaskStatus::DispatchedExternal
+                    };
                     task.external_gid = Some(res.external_gid);
                     task.error = Some(res.message);
                 }
@@ -859,7 +896,116 @@ impl AppController {
         parser::share::resolve_share_item(&item, optional_cookie.as_deref(), proxy.as_deref()).await
     }
 
+    fn start_external_progress_poller(&self, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
+        let state = self.state.clone();
+        let storage = self.storage.clone();
+        self.rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+
+                let (cfg, targets): (AppConfig, Vec<(TaskId, BackendKind, String)>) = {
+                    let st = state.read();
+                    let list = st
+                        .tasks
+                        .values()
+                        .filter(|t| {
+                            matches!(
+                                t.backend,
+                                BackendKind::Aria2 | BackendKind::Motrix | BackendKind::Gopeed
+                            ) && !matches!(t.status, TaskStatus::Completed | TaskStatus::Failed)
+                                && t.external_gid.is_some()
+                        })
+                        .filter_map(|t| {
+                            t.external_gid
+                                .clone()
+                                .map(|gid| (t.id.clone(), t.backend, gid))
+                        })
+                        .collect();
+                    (st.config.clone(), list)
+                };
+
+                if targets.is_empty() {
+                    continue;
+                }
+
+                let mut updates = Vec::new();
+                for (task_id, backend, gid) in targets {
+                    let prog_res = match backend {
+                        BackendKind::Aria2 => {
+                            Aria2Adapter::aria2(cfg.aria2.clone()).tell_status(&gid).await
+                        }
+                        BackendKind::Motrix => {
+                            Aria2Adapter::motrix(cfg.motrix.clone()).tell_status(&gid).await
+                        }
+                        BackendKind::Gopeed => {
+                            GopeedAdapter::new(cfg.gopeed.clone()).get_task(&gid).await
+                        }
+                        _ => continue,
+                    };
+                    if let Ok(prog) = prog_res {
+                        updates.push((task_id, prog));
+                    }
+                }
+
+                if updates.is_empty() {
+                    continue;
+                }
+
+                let mut persist_list = Vec::new();
+                let mut changed = false;
+                {
+                    let mut st = state.write();
+                    let now = Utc::now();
+                    for (task_id, prog) in updates {
+                        if let Some(t) = st.tasks.get_mut(&task_id) {
+                            t.status = prog.status;
+                            if prog.total_bytes.is_some() {
+                                t.total_bytes = prog.total_bytes;
+                            }
+                            t.downloaded_bytes = prog.downloaded_bytes;
+                            t.speed_bps = prog.speed_bps;
+                            t.active_threads = prog.active_threads;
+                            t.eta_secs = match (prog.speed_bps, t.total_bytes) {
+                                (s, Some(total)) if s > 0 && total > t.downloaded_bytes => {
+                                    Some((total - t.downloaded_bytes) / s)
+                                }
+                                _ if prog.status == TaskStatus::Completed => Some(0),
+                                _ => None,
+                            };
+                            if prog.status == TaskStatus::Failed {
+                                t.error = prog.error;
+                            } else if t
+                                .error
+                                .as_deref()
+                                .is_some_and(|e| e.starts_with("已推送到 "))
+                            {
+                                t.error = None;
+                            }
+                            t.updated_at = now;
+                            persist_list.push(t.clone());
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        st.version = st.version.wrapping_add(1);
+                    }
+                }
+                for t in persist_list {
+                    let _ = storage.upsert_task(&t);
+                }
+            }
+        });
+    }
+
     pub fn shutdown(&self) {
+        let _ = self.poll_stop_tx.send(true);
         self.pause_all();
         self.sidecars.stop_all();
         if let Some(h) = self.rpc_handle.write().take() {

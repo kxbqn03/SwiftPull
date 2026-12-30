@@ -4,7 +4,7 @@ pub use sidecar::{ManagedEngineKind, SidecarManager};
 use chrono::Utc;
 use core_model::{
     AppConfig, AppResult, BackendHealth, BackendKind, DownloadRequest, GopeedEndpointConfig,
-    IdmConfig, RpcEndpointConfig, SwiftPullError,
+    IdmConfig, RpcEndpointConfig, SwiftPullError, TaskStatus,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -18,6 +18,16 @@ pub struct DispatchResult {
     pub backend: BackendKind,
     pub external_gid: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalTaskProgress {
+    pub status: TaskStatus,
+    pub total_bytes: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub speed_bps: u64,
+    pub active_threads: u8,
+    pub error: Option<String>,
 }
 
 fn http_client() -> AppResult<Client> {
@@ -135,6 +145,11 @@ impl Aria2Adapter {
             "split".to_string(),
             Value::String(req.threads.clamp(1, core_model::MAX_THREADS).to_string()),
         );
+        opts.insert(
+            "max-connection-per-server".to_string(),
+            Value::String("16".to_string()),
+        );
+        opts.insert("allow-overwrite".to_string(), Value::String("true".to_string()));
         if !req.headers.is_empty() {
             let header_lines: Vec<Value> = req
                 .headers
@@ -143,12 +158,28 @@ impl Aria2Adapter {
                 .collect();
             opts.insert("header".to_string(), Value::Array(header_lines));
         }
-        if let Some(proxy) = req.proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+        let has_proxy = req
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if let Some(proxy) = req.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             opts.insert("all-proxy".to_string(), Value::String(proxy.to_string()));
         }
 
+        let mut uris = vec![req.url.clone()];
+        if !has_proxy {
+            for m in &req.mirror_urls {
+                let t = m.trim();
+                if !t.is_empty() && !uris.iter().any(|u| u == t) {
+                    uris.push(t.to_string());
+                }
+            }
+        }
+
         let res = self
-            .call_rpc("aria2.addUri", vec![json!([req.url]), Value::Object(opts)])
+            .call_rpc("aria2.addUri", vec![json!(uris), Value::Object(opts)])
             .await?;
         let gid = res
             .as_str()
@@ -162,6 +193,11 @@ impl Aria2Adapter {
             external_gid: gid.clone(),
             message: format!("已推送到 {} (GID: {gid})", self.backend.label()),
         })
+    }
+
+    pub async fn tell_status(&self, gid: &str) -> AppResult<ExternalTaskProgress> {
+        let res = self.call_rpc("aria2.tellStatus", vec![json!(gid)]).await?;
+        Ok(parse_aria2_status(&res))
     }
 
     pub async fn pause(&self, gid: &str) -> AppResult<()> {
@@ -301,6 +337,70 @@ impl GopeedAdapter {
             backend: BackendKind::Gopeed,
             external_gid: id.clone(),
             message: format!("已推送到 Gopeed (ID: {id})"),
+        })
+    }
+
+    pub async fn get_task(&self, id: &str) -> AppResult<ExternalTaskProgress> {
+        let client = http_client()?;
+        let resp = self
+            .apply_auth(client.get(self.url(&format!("/api/v1/tasks/{id}"))))
+            .send()
+            .await
+            .map_err(|e| SwiftPullError::Backend {
+                backend: "Gopeed".to_string(),
+                message: e.to_string(),
+            })?;
+        let val: Value = resp.json().await.map_err(|e| SwiftPullError::Backend {
+            backend: "Gopeed".to_string(),
+            message: e.to_string(),
+        })?;
+        if val.get("code").and_then(Value::as_i64).unwrap_or(-1) != 0 {
+            let msg = val
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("gopeed get_task failed");
+            return Err(SwiftPullError::Backend {
+                backend: "Gopeed".to_string(),
+                message: msg.to_string(),
+            });
+        }
+        let data = val.get("data").unwrap_or(&Value::Null);
+        let status = match data.get("status").and_then(Value::as_str).unwrap_or("") {
+            "running" => TaskStatus::Downloading,
+            "ready" | "wait" => TaskStatus::Queued,
+            "pause" => TaskStatus::Paused,
+            "done" => TaskStatus::Completed,
+            "error" => TaskStatus::Failed,
+            _ => TaskStatus::Downloading,
+        };
+        let total_bytes = data
+            .pointer("/meta/res/size")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        let downloaded_bytes = data
+            .pointer("/progress/downloaded")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let speed_bps = data
+            .pointer("/progress/speed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let error = if status == TaskStatus::Failed {
+            data.get("err")
+                .or_else(|| data.get("error"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        Ok(ExternalTaskProgress {
+            status,
+            total_bytes,
+            downloaded_bytes,
+            speed_bps,
+            active_threads: if status == TaskStatus::Downloading { 1 } else { 0 },
+            error,
         })
     }
 
@@ -507,6 +607,47 @@ pub async fn dispatch_external(cfg: &AppConfig, req: &DownloadRequest) -> AppRes
     }
 }
 
+fn parse_u64_field(val: &Value, key: &str) -> u64 {
+    val.get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(0)
+}
+
+pub fn parse_aria2_status(val: &Value) -> ExternalTaskProgress {
+    let status = match val.get("status").and_then(Value::as_str).unwrap_or("") {
+        "active" => TaskStatus::Downloading,
+        "waiting" => TaskStatus::Queued,
+        "paused" | "removed" => TaskStatus::Paused,
+        "complete" => TaskStatus::Completed,
+        "error" => TaskStatus::Failed,
+        _ => TaskStatus::Downloading,
+    };
+    let total_raw = parse_u64_field(val, "totalLength");
+    let total_bytes = (total_raw > 0).then_some(total_raw);
+    let downloaded_bytes = parse_u64_field(val, "completedLength");
+    let speed_bps = parse_u64_field(val, "downloadSpeed");
+    let active_threads = parse_u64_field(val, "connections").min(u8::MAX as u64) as u8;
+    let error = if status == TaskStatus::Failed {
+        val.get("errorMessage")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    ExternalTaskProgress {
+        status,
+        total_bytes,
+        downloaded_bytes,
+        speed_bps,
+        active_threads,
+        error,
+    }
+}
+
 pub async fn check_all_health(cfg: &AppConfig) -> Vec<BackendHealth> {
     let aria2 = Aria2Adapter::aria2(cfg.aria2.clone());
     let motrix = Aria2Adapter::motrix(cfg.motrix.clone());
@@ -653,7 +794,47 @@ mod tests {
         assert!(text.contains("cookie: sid=123\r\n"));
         assert!(text.contains("referer: https://pan.quark.cn/\r\n"));
         assert!(text.contains("User-Agent: Mozilla/5.0\r\n"));
-        assert!(text.ends_with(">\r\n"));
+        assert_eq!(text.ends_with(">\r\n"), true);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn aria2_tell_status_parses_live_progress() {
+        let active_val = json!({
+            "status": "active",
+            "totalLength": "269259760",
+            "completedLength": "134629880",
+            "downloadSpeed": "5242880",
+            "connections": "16"
+        });
+        let p = parse_aria2_status(&active_val);
+        assert_eq!(p.status, TaskStatus::Downloading);
+        assert_eq!(p.total_bytes, Some(269259760));
+        assert_eq!(p.downloaded_bytes, 134629880);
+        assert_eq!(p.speed_bps, 5242880);
+        assert_eq!(p.active_threads, 16);
+        assert_eq!(p.error, None);
+
+        let err_val = json!({
+            "status": "error",
+            "totalLength": "0",
+            "completedLength": "0",
+            "downloadSpeed": "0",
+            "connections": "0",
+            "errorMessage": "timeout"
+        });
+        let pe = parse_aria2_status(&err_val);
+        assert_eq!(pe.status, TaskStatus::Failed);
+        assert_eq!(pe.total_bytes, None);
+        assert_eq!(pe.error.as_deref(), Some("timeout"));
+
+        let done_val = json!({
+            "status": "complete",
+            "totalLength": "100",
+            "completedLength": "100",
+            "downloadSpeed": "0",
+            "connections": "0"
+        });
+        assert_eq!(parse_aria2_status(&done_val).status, TaskStatus::Completed);
     }
 }

@@ -296,9 +296,9 @@ pub fn render_ambient_orbs(dark: bool, material: GlassMaterial) -> AnyElement {
         (false, GlassMaterial::Opaque) => 0.40,
         (false, _) => 1.0,
     };
-    let orb1_color = col(if dark { 0x38bdf82e } else { 0x38bdf828 });
-    let orb2_color = col(if dark { 0x6366f130 } else { 0x6366f124 });
-    let orb3_color = col(if dark { 0x2dd4bf22 } else { 0x2dd4bf22 });
+    let orb1_color = col(if dark { 0x38bdf826 } else { 0x38bdf822 });
+    let orb2_color = col(if dark { 0x6366f12a } else { 0x6366f11f });
+    let orb3_color = col(if dark { 0x2dd4bf1e } else { 0x2dd4bf1e });
 
     div()
         .absolute()
@@ -307,10 +307,17 @@ pub fn render_ambient_orbs(dark: bool, material: GlassMaterial) -> AnyElement {
         .child(
             div()
                 .absolute()
-                .w(px(520.))
-                .h(px(520.))
+                .w(px(280.))
+                .h(px(280.))
                 .rounded_full()
-                .bg(orb1_color)
+                .bg(rgba(0x00000001))
+                .shadow(vec![BoxShadow {
+                    color: orb1_color,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(160.),
+                    spread_radius: px(80.),
+                    inset: false,
+                }])
                 .with_animation(
                     "ambient-orb-1",
                     Animation::new(Duration::from_secs(9))
@@ -318,8 +325,8 @@ pub fn render_ambient_orbs(dark: bool, material: GlassMaterial) -> AnyElement {
                         .with_easing(pulsating_between(0.0, 1.0))
                         .with_max_fps(20.0),
                     move |el, p| {
-                        el.left(px(-140.0 + p * 68.0))
-                            .top(px(-120.0 + p * 44.0))
+                        el.left(px(-60.0 + p * 68.0))
+                            .top(px(-40.0 + p * 44.0))
                             .opacity((0.65 + 0.35 * p) * alpha_scale)
                     },
                 ),
@@ -327,10 +334,17 @@ pub fn render_ambient_orbs(dark: bool, material: GlassMaterial) -> AnyElement {
         .child(
             div()
                 .absolute()
-                .w(px(460.))
-                .h(px(460.))
+                .w(px(260.))
+                .h(px(260.))
                 .rounded_full()
-                .bg(orb2_color)
+                .bg(rgba(0x00000001))
+                .shadow(vec![BoxShadow {
+                    color: orb2_color,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(160.),
+                    spread_radius: px(80.),
+                    inset: false,
+                }])
                 .with_animation(
                     "ambient-orb-2",
                     Animation::new(Duration::from_secs(11))
@@ -338,8 +352,8 @@ pub fn render_ambient_orbs(dark: bool, material: GlassMaterial) -> AnyElement {
                         .with_easing(pulsating_between(0.0, 1.0))
                         .with_max_fps(20.0),
                     move |el, p| {
-                        el.right(px(-120.0 + (1.0 - p) * 60.0))
-                            .bottom(px(-140.0 + p * 52.0))
+                        el.right(px(-40.0 + (1.0 - p) * 60.0))
+                            .bottom(px(-60.0 + p * 52.0))
                             .opacity((0.60 + 0.40 * (1.0 - p)) * alpha_scale)
                     },
                 ),
@@ -347,10 +361,17 @@ pub fn render_ambient_orbs(dark: bool, material: GlassMaterial) -> AnyElement {
         .child(
             div()
                 .absolute()
-                .w(px(360.))
-                .h(px(360.))
+                .w(px(220.))
+                .h(px(220.))
                 .rounded_full()
-                .bg(orb3_color)
+                .bg(rgba(0x00000001))
+                .shadow(vec![BoxShadow {
+                    color: orb3_color,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(150.),
+                    spread_radius: px(70.),
+                    inset: false,
+                }])
                 .with_animation(
                     "ambient-orb-3",
                     Animation::new(Duration::from_secs(13))
@@ -358,8 +379,8 @@ pub fn render_ambient_orbs(dark: bool, material: GlassMaterial) -> AnyElement {
                         .with_easing(pulsating_between(0.0, 1.0))
                         .with_max_fps(20.0),
                     move |el, p| {
-                        el.left(px(380.0 + (0.5 - p) * 90.0))
-                            .top(px(140.0 + p * 56.0))
+                        el.left(px(420.0 + (0.5 - p) * 90.0))
+                            .top(px(180.0 + p * 56.0))
                             .opacity((0.50 + 0.40 * p) * alpha_scale)
                     },
                 ),

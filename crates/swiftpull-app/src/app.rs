@@ -105,6 +105,7 @@ pub struct SwiftPullApp {
     pub selected_threads: u8,
     pub selected_backend: BackendKind,
     pub is_resolving: bool,
+    pub paste_resolving: bool,
 
     // Netdisk view state
     pub share_text_input: Entity<InputState>,
@@ -358,6 +359,7 @@ impl SwiftPullApp {
             selected_threads: cfg.default_threads,
             selected_backend: cfg.default_backend,
             is_resolving: false,
+            paste_resolving: false,
             share_text_input,
             share_pwd_input,
             share_result: None,
@@ -444,16 +446,90 @@ impl SwiftPullApp {
     }
 
     pub fn paste_and_parse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            Ok(txt) if !txt.trim().is_empty() => {
-                self.url_input
-                    .update(cx, |s, cx| s.set_value(txt.trim().to_string(), window, cx));
-                self.active_page = Page::NewTask;
-                self.page_anim_seq = self.page_anim_seq.wrapping_add(1);
-                self.trigger_smart_resolve(window, cx);
-            }
-            _ => self.notify_msg("剪贴板为空或无法读取文本", true, cx),
+        if self.paste_resolving {
+            return;
         }
+        let Ok(txt) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) else {
+            self.notify_msg("剪贴板为空或无法读取文本", true, cx);
+            return;
+        };
+        let raw = txt.trim().to_string();
+        if raw.is_empty() {
+            self.notify_msg("剪贴板为空或无法读取文本", true, cx);
+            return;
+        }
+
+        self.paste_resolving = true;
+        self.notify_msg("正在解析剪贴板链接并开始下载...", false, cx);
+
+        let ctrl = self.controller.clone();
+        let backend = ctrl.config().default_backend;
+        let is_share = parser::share::is_netdisk_share_url(&raw);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        enum PasteOutcome {
+            Direct(core_model::AppResult<ResolvedFile>),
+            ShareSingle(core_model::AppResult<ResolvedFile>),
+            ShareMulti(ShareParseResult),
+            ShareErr(core_model::SwiftPullError),
+        }
+
+        ctrl.runtime().spawn(async move {
+            let outcome = if is_share {
+                match ctrl.parse_share_link_async(raw, None).await {
+                    Ok(parsed) => {
+                        let files: Vec<ShareFileItem> =
+                            parsed.items.iter().filter(|it| !it.is_dir).cloned().collect();
+                        if files.len() == 1 {
+                            match ctrl.resolve_share_item_async(files[0].clone()).await {
+                                Ok(resolved) => PasteOutcome::ShareSingle(Ok(resolved)),
+                                Err(e) => {
+                                    // Keep share result ready in case user needs to log in
+                                    let _ = e;
+                                    PasteOutcome::ShareMulti(parsed)
+                                }
+                            }
+                        } else {
+                            PasteOutcome::ShareMulti(parsed)
+                        }
+                    }
+                    Err(e) => PasteOutcome::ShareErr(e),
+                }
+            } else {
+                PasteOutcome::Direct(ctrl.smart_resolve_async(raw, HashMap::new()).await)
+            };
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.paste_resolving = false;
+                match outcome {
+                    Ok(PasteOutcome::Direct(Ok(file)))
+                    | Ok(PasteOutcome::ShareSingle(Ok(file))) => {
+                        app.enqueue_resolved_in_place(file, backend, cx);
+                    }
+                    Ok(PasteOutcome::Direct(Err(e)))
+                    | Ok(PasteOutcome::ShareSingle(Err(e)))
+                    | Ok(PasteOutcome::ShareErr(e)) => {
+                        app.notify_msg(format!("粘贴解析失败: {e}"), true, cx);
+                    }
+                    Ok(PasteOutcome::ShareMulti(parsed)) => {
+                        let count = parsed.items.iter().filter(|i| !i.is_dir).count();
+                        let label = parsed.provider.label();
+                        app.share_result = Some(parsed);
+                        app.notify_msg(
+                            format!("已解析 {label}（{count} 个文件，如需登录或勾选请在「网盘解析中心」操作）"),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(_) => app.notify_msg("粘贴解析被中断", true, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1131,6 +1207,34 @@ impl SwiftPullApp {
                 self.snapshot = self.controller.snapshot();
                 self.switch_page(Page::Downloads, cx);
                 self.notify_msg(format!("已推送任务: {} → {}", file.filename, backend.label()), false, cx);
+            }
+            Err(e) => self.notify_msg(format!("创建任务失败: {e}"), true, cx),
+        }
+    }
+
+    fn enqueue_resolved_in_place(
+        &mut self,
+        file: ResolvedFile,
+        backend: BackendKind,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.controller.config();
+        let mut req = DownloadRequest::new(file.url, cfg.default_save_dir);
+        req.mirror_urls = file.mirror_urls;
+        req.filename = Some(file.filename.clone());
+        req.headers = file.headers;
+        req.threads = cfg.default_threads;
+        req.backend = backend;
+        req.expected_hash = file.expected_hash;
+        req.origin = file.origin;
+        match self.controller.submit_task(req) {
+            Ok(_) => {
+                self.snapshot = self.controller.snapshot();
+                self.notify_msg(
+                    format!("已解析并开始下载: {} → {}", file.filename, backend.label()),
+                    false,
+                    cx,
+                );
             }
             Err(e) => self.notify_msg(format!("创建任务失败: {e}"), true, cx),
         }

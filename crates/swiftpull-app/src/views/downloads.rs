@@ -54,6 +54,7 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                             Button::new("btn-paste-parse")
                                 .outline()
                                 .small()
+                                .loading(app.paste_resolving)
                                 .icon(IconName::Clipboard)
                                 .label("粘贴解析")
                                 .on_click(cx.listener(|this, _, window, cx| {
