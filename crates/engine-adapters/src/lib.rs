@@ -1,10 +1,12 @@
 pub mod sidecar;
 pub use sidecar::{ManagedEngineKind, SidecarManager};
 
+use base64::Engine as _;
 use chrono::Utc;
 use core_model::{
     AppConfig, AppResult, BackendHealth, BackendKind, DownloadRequest, GopeedEndpointConfig,
-    IdmConfig, RpcEndpointConfig, SwiftPullError, TaskStatus,
+    IdmConfig, RpcEndpointConfig, SwiftPullError, TaskStatus, is_magnet_url, is_metalink_target,
+    is_torrent_target,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -28,6 +30,8 @@ pub struct ExternalTaskProgress {
     pub speed_bps: u64,
     pub active_threads: u8,
     pub error: Option<String>,
+    pub followed_by: Option<String>,
+    pub bittorrent_name: Option<String>,
 }
 
 fn http_client() -> AppResult<Client> {
@@ -138,8 +142,13 @@ impl Aria2Adapter {
             "dir".to_string(),
             Value::String(req.save_dir.to_string_lossy().into_owned()),
         );
-        if let Some(name) = req.filename.as_deref().filter(|s| !s.trim().is_empty()) {
-            opts.insert("out".to_string(), Value::String(name.to_string()));
+        let is_bt_or_meta = is_magnet_url(&req.url)
+            || is_torrent_target(&req.url)
+            || is_metalink_target(&req.url);
+        if !is_bt_or_meta {
+            if let Some(name) = req.filename.as_deref().filter(|s| !s.trim().is_empty()) {
+                opts.insert("out".to_string(), Value::String(name.to_string()));
+            }
         }
         opts.insert(
             "split".to_string(),
@@ -168,21 +177,56 @@ impl Aria2Adapter {
             opts.insert("all-proxy".to_string(), Value::String(proxy.to_string()));
         }
 
-        let mut uris = vec![req.url.clone()];
-        if !has_proxy {
-            for m in &req.mirror_urls {
-                let t = m.trim();
-                if !t.is_empty() && !uris.iter().any(|u| u == t) {
-                    uris.push(t.to_string());
+        let res = if let Some(local_path) = resolve_local_file_path(&req.url) {
+            if is_torrent_target(&req.url) {
+                let raw = fs::read(&local_path).map_err(|e| {
+                    SwiftPullError::Io(format!("读取种子文件失败 ({}): {e}", local_path.display()))
+                })?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+                self.call_rpc(
+                    "aria2.addTorrent",
+                    vec![Value::String(b64), json!([]), Value::Object(opts)],
+                )
+                .await?
+            } else if is_metalink_target(&req.url) {
+                let raw = fs::read(&local_path).map_err(|e| {
+                    SwiftPullError::Io(format!(
+                        "读取 Metalink 文件失败 ({}): {e}",
+                        local_path.display()
+                    ))
+                })?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+                self.call_rpc("aria2.addMetalink", vec![Value::String(b64), Value::Object(opts)])
+                    .await?
+            } else {
+                let mut uris = vec![req.url.clone()];
+                if !has_proxy {
+                    for m in &req.mirror_urls {
+                        let t = m.trim();
+                        if !t.is_empty() && !uris.iter().any(|u| u == t) {
+                            uris.push(t.to_string());
+                        }
+                    }
+                }
+                self.call_rpc("aria2.addUri", vec![json!(uris), Value::Object(opts)])
+                    .await?
+            }
+        } else {
+            let mut uris = vec![req.url.clone()];
+            if !has_proxy {
+                for m in &req.mirror_urls {
+                    let t = m.trim();
+                    if !t.is_empty() && !uris.iter().any(|u| u == t) {
+                        uris.push(t.to_string());
+                    }
                 }
             }
-        }
-
-        let res = self
-            .call_rpc("aria2.addUri", vec![json!(uris), Value::Object(opts)])
-            .await?;
+            self.call_rpc("aria2.addUri", vec![json!(uris), Value::Object(opts)])
+                .await?
+        };
         let gid = res
             .as_str()
+            .or_else(|| res.as_array().and_then(|a| a.first()).and_then(Value::as_str))
             .ok_or_else(|| SwiftPullError::Backend {
                 backend: self.backend.label().to_string(),
                 message: format!("missing gid in response: {res}"),
@@ -401,6 +445,8 @@ impl GopeedAdapter {
             speed_bps,
             active_threads: if status == TaskStatus::Downloading { 1 } else { 0 },
             error,
+            followed_by: None,
+            bittorrent_name: None,
         })
     }
 
@@ -607,6 +653,27 @@ pub async fn dispatch_external(cfg: &AppConfig, req: &DownloadRequest) -> AppRes
     }
 }
 
+pub fn resolve_local_file_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.to_ascii_lowercase().starts_with("file://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        return parsed.to_file_path().ok();
+    }
+    let bytes = trimmed.as_bytes();
+    let is_windows_abs =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+    if is_windows_abs || trimmed.starts_with('/') || trimmed.starts_with("\\\\") {
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn parse_u64_field(val: &Value, key: &str) -> u64 {
     val.get(key)
         .and_then(|v| {
@@ -638,6 +705,18 @@ pub fn parse_aria2_status(val: &Value) -> ExternalTaskProgress {
     } else {
         None
     };
+    let followed_by = val
+        .get("followedBy")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned);
+    let bittorrent_name = val
+        .pointer("/bittorrent/info/name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned);
     ExternalTaskProgress {
         status,
         total_bytes,
@@ -645,6 +724,8 @@ pub fn parse_aria2_status(val: &Value) -> ExternalTaskProgress {
         speed_bps,
         active_threads,
         error,
+        followed_by,
+        bittorrent_name,
     }
 }
 
@@ -836,5 +917,65 @@ mod tests {
             "connections": "0"
         });
         assert_eq!(parse_aria2_status(&done_val).status, TaskStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn aria2_add_torrent_and_followed_by_magnet_handoff() {
+        let dir = std::env::temp_dir().join(format!("swp_bt_{}", core_model::new_task_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let torrent_path = dir.join("ubuntu.torrent");
+        let torrent_bytes = b"d8:announce21:http://tracker/ann4:infod4:name6:ubuntu6:lengthi1024eee";
+        fs::write(&torrent_path, torrent_bytes).unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cap_clone = captured.clone();
+        let app = Router::new().route(
+            "/jsonrpc",
+            post(move |Json(body): Json<Value>| {
+                let cap = cap_clone.clone();
+                async move {
+                    cap.lock().push(body);
+                    Json(json!({"id":"1","jsonrpc":"2.0","result":"bt-gid-1"}))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = Aria2Adapter::aria2(RpcEndpointConfig {
+            url: format!("http://{addr}/jsonrpc"),
+            secret: String::new(),
+            enabled: true,
+            auto_start_managed: true,
+        });
+        let mut req = DownloadRequest::new(torrent_path.to_string_lossy().into_owned(), dir.clone());
+        req.filename = Some("ubuntu.torrent".into());
+        let res = adapter.dispatch(&req).await.unwrap();
+        assert_eq!(res.external_gid, "bt-gid-1");
+
+        let sent = captured.lock().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["method"], "aria2.addTorrent");
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(torrent_bytes);
+        assert_eq!(sent[0]["params"][0], expected_b64);
+        assert!(sent[0]["params"][2].get("out").is_none());
+
+        let meta_done = json!({
+            "status": "complete",
+            "totalLength": "0",
+            "completedLength": "0",
+            "downloadSpeed": "0",
+            "connections": "0",
+            "followedBy": ["bt-real-gid-2"],
+            "bittorrent": { "info": { "name": "Ubuntu-24.04.iso" } }
+        });
+        let p = parse_aria2_status(&meta_done);
+        assert_eq!(p.followed_by.as_deref(), Some("bt-real-gid-2"));
+        assert_eq!(p.bittorrent_name.as_deref(), Some("Ubuntu-24.04.iso"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

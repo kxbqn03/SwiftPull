@@ -33,7 +33,7 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("下载链接 / LinkSwift 命令"),
+                        .child("下载链接 / 磁力 / 种子 / LinkSwift 命令"),
                 )
                 .child(
                     h_flex()
@@ -48,6 +48,15 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                 .label("智能解析")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.trigger_smart_resolve(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-new-import-torrent")
+                                .outline()
+                                .icon(IconName::FolderOpen)
+                                .label("导入 .torrent")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_torrent_files(cx);
                                 })),
                         ),
                 )

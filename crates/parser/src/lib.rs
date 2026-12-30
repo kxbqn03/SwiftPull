@@ -1,9 +1,11 @@
 pub mod qr_login;
 pub mod share;
 
+use base64::Engine as _;
 use core_model::{
     AppResult, HashSpec, NetdiskEntry, ResolvedFile, SourceOrigin, SwiftPullError,
-    infer_filename_from_url,
+    infer_filename_from_url, is_ftp_or_sftp_url, is_magnet_url, is_metalink_target,
+    is_torrent_target, sanitize_filename,
 };
 use engine_native::{
     build_header_map, build_http_client, build_routes, detect_configured_windows_proxy,
@@ -138,6 +140,59 @@ fn tokenize_shell_command(cmd: &str) -> Vec<String> {
     out
 }
 
+pub fn decode_thunder_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix("thunder://")
+        .or_else(|| trimmed.strip_prefix("THUNDER://"))
+        .or_else(|| {
+            if trimmed.len() > 10 && trimmed[..10].eq_ignore_ascii_case("thunder://") {
+                Some(&trimmed[10..])
+            } else {
+                None
+            }
+        })?;
+    let b64 = rest.trim().trim_end_matches('/');
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64))
+        .ok()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    let unwrapped = decoded
+        .strip_prefix("AA")
+        .and_then(|s| s.strip_suffix("ZZ"))?
+        .trim();
+    if unwrapped.is_empty() {
+        None
+    } else {
+        Some(unwrapped.to_string())
+    }
+}
+
+pub fn extract_magnet_display_name(magnet: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(magnet.trim()) {
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("dn") {
+                let clean = sanitize_filename(&v);
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+        }
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("xt") {
+                if let Some(hash) = v.rsplit(':').next() {
+                    let h = hash.trim();
+                    if h.len() >= 8 {
+                        return format!("magnet_{}", &h[..8.min(h.len())]);
+                    }
+                }
+            }
+        }
+    }
+    infer_filename_from_url(magnet)
+}
+
 pub fn is_github_release_url(url: &str) -> bool {
     url.starts_with("https://github.com/") && url.contains("/releases/download/")
 }
@@ -170,6 +225,59 @@ pub async fn smart_resolve(
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(SwiftPullError::InvalidInput("请输入下载链接或命令".to_string()));
+    }
+
+    let decoded_thunder = decode_thunder_url(trimmed);
+    let trimmed = decoded_thunder.as_deref().unwrap_or(trimmed).trim();
+
+    if is_magnet_url(trimmed) {
+        return Ok(ResolvedFile {
+            url: trimmed.to_string(),
+            mirror_urls: Vec::new(),
+            filename: extract_magnet_display_name(trimmed),
+            size: None,
+            headers: HashMap::new(),
+            expected_hash: None,
+            range_supported: None,
+            origin: SourceOrigin::BitTorrent,
+        });
+    }
+
+    let is_local_or_file_uri = trimmed.to_ascii_lowercase().starts_with("file:///")
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && matches!(trimmed.as_bytes()[2], b'\\' | b'/'));
+
+    if is_local_or_file_uri && (is_torrent_target(trimmed) || is_metalink_target(trimmed)) {
+        let origin = if is_torrent_target(trimmed) {
+            SourceOrigin::BitTorrent
+        } else {
+            SourceOrigin::Metalink
+        };
+        return Ok(ResolvedFile {
+            url: trimmed.to_string(),
+            mirror_urls: Vec::new(),
+            filename: infer_filename_from_url(trimmed),
+            size: None,
+            headers: HashMap::new(),
+            expected_hash: None,
+            range_supported: None,
+            origin,
+        });
+    }
+
+    if is_ftp_or_sftp_url(trimmed) {
+        return Ok(ResolvedFile {
+            url: trimmed.to_string(),
+            mirror_urls: Vec::new(),
+            filename: infer_filename_from_url(trimmed),
+            size: None,
+            headers: HashMap::new(),
+            expected_hash: None,
+            range_supported: None,
+            origin: SourceOrigin::FtpSftp,
+        });
     }
 
     if let Some(mut snippet) = parse_linkswift_snippet(trimmed) {
@@ -271,6 +379,16 @@ pub async fn smart_resolve(
                 .await;
     }
 
+    let origin = if is_torrent_target(trimmed) {
+        SourceOrigin::BitTorrent
+    } else if is_metalink_target(trimmed) {
+        SourceOrigin::Metalink
+    } else if is_gh {
+        SourceOrigin::GitHubParser
+    } else {
+        SourceOrigin::Manual
+    };
+
     Ok(ResolvedFile {
         url: trimmed.to_string(),
         mirror_urls,
@@ -279,11 +397,7 @@ pub async fn smart_resolve(
         headers,
         expected_hash,
         range_supported,
-        origin: if is_gh {
-            SourceOrigin::GitHubParser
-        } else {
-            SourceOrigin::Manual
-        },
+        origin,
     })
 }
 
@@ -779,5 +893,39 @@ mod tests {
         let bf = parse_baidu_download_response(&baidu_dl, "BDUSS=xyz").unwrap();
         assert_eq!(bf.origin, SourceOrigin::BaiduParser);
         assert_eq!(bf.headers.get("User-Agent").map(String::as_str), Some("pan.baidu.com"));
+    }
+
+    #[tokio::test]
+    async fn parses_magnet_torrent_ftp_and_thunder_links() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu%2024.04.iso";
+        let m = smart_resolve(magnet, &HashMap::new(), None, &[]).await.unwrap();
+        assert_eq!(m.origin, SourceOrigin::BitTorrent);
+        assert_eq!(m.filename, "Ubuntu 24.04.iso");
+
+        let magnet_no_dn = "magnet:?xt=urn:btih:abcdef1234567890";
+        assert_eq!(extract_magnet_display_name(magnet_no_dn), "magnet_abcdef12");
+
+        let local_torrent = r"D:\Downloads\debian-12.torrent";
+        let t = smart_resolve(local_torrent, &HashMap::new(), None, &[]).await.unwrap();
+        assert_eq!(t.origin, SourceOrigin::BitTorrent);
+        assert_eq!(t.filename, "debian-12.torrent");
+
+        let local_meta = "file:///D:/Downloads/archive.meta4";
+        let ml = smart_resolve(local_meta, &HashMap::new(), None, &[]).await.unwrap();
+        assert_eq!(ml.origin, SourceOrigin::Metalink);
+        assert_eq!(ml.filename, "archive.meta4");
+
+        let ftp = "ftp://ftp.example.com/pub/release.tar.gz";
+        let f = smart_resolve(ftp, &HashMap::new(), None, &[]).await.unwrap();
+        assert_eq!(f.origin, SourceOrigin::FtpSftp);
+        assert_eq!(f.filename, "release.tar.gz");
+
+        let inner = "ftp://ftp.example.com/pub/tool.zip";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("AA{inner}ZZ"));
+        let thunder = format!("thunder://{encoded}");
+        assert_eq!(decode_thunder_url(&thunder).as_deref(), Some(inner));
+        let th = smart_resolve(&thunder, &HashMap::new(), None, &[]).await.unwrap();
+        assert_eq!(th.url, inner);
+        assert_eq!(th.origin, SourceOrigin::FtpSftp);
     }
 }

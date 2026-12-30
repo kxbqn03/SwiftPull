@@ -42,8 +42,8 @@ impl Page {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Page::Downloads => "纯 Rust 动态区间窃取多线程引擎，支持断点续传与分片可视化",
-            Page::NewTask => "支持直链、GitHub Releases 多源加速、LinkSwift curl/aria2c 命令一键解析",
+            Page::Downloads => "支持 HTTP/HTTPS、BT 种子 / 磁力、Metalink、FTP/SFTP、迅雷链接与五大网盘全协议下载",
+            Page::NewTask => "支持直链、magnet: 磁力、.torrent 种子、Metalink、FTP/SFTP、thunder://、GitHub 加速与 LinkSwift 命令",
             Page::Netdisk => "支持免登录解析 123云盘 / 夸克 / 天翼 / 蓝奏云 / 百度 分享链接，也可导入自有 Cookie 浏览网盘",
             Page::Engines => "统一管理与调度 Aria2 / Motrix / Gopeed / IDM 外部下载器",
             Page::LinkSwift => "内置兼容 Aria2 JSON-RPC、Gopeed REST 与 LinkSwift IDM 桥接协议",
@@ -178,7 +178,7 @@ impl SwiftPullApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名、URL 或来源..."));
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入 HTTP/HTTPS 直链、GitHub Release 链接，或粘贴 LinkSwift 的 curl / aria2c 命令")
+                .placeholder("输入 HTTP/HTTPS、magnet: 磁力、.torrent 路径、FTP/SFTP、thunder:// 或 LinkSwift 命令")
         });
         let filename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("留空自动推断文件名"));
@@ -1250,6 +1250,53 @@ impl SwiftPullApp {
                 );
             }
             Err(e) => self.notify_msg(format!("创建任务失败: {e}"), true, cx),
+        }
+    }
+
+    pub fn import_torrent_files(&mut self, cx: &mut Context<Self>) {
+        let Some(files) = rfd::FileDialog::new()
+            .add_filter("BT 种子 / Metalink", &["torrent", "metalink", "meta4"])
+            .pick_files()
+        else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let cfg = self.controller.config();
+        let mut added = 0usize;
+        let mut last_err = None;
+        for path in files {
+            let path_str = path.to_string_lossy().into_owned();
+            let filename = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| core_model::infer_filename_from_url(&path_str));
+            let origin = if core_model::is_metalink_target(&path_str) {
+                SourceOrigin::Metalink
+            } else {
+                SourceOrigin::BitTorrent
+            };
+            let mut req = DownloadRequest::new(path_str, cfg.default_save_dir.clone());
+            req.filename = Some(filename);
+            req.threads = cfg.default_threads;
+            req.backend = BackendKind::Aria2;
+            req.origin = origin;
+            match self.controller.submit_task(req) {
+                Ok(_) => added += 1,
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        self.snapshot = self.controller.snapshot();
+        if added > 0 {
+            self.switch_page(Page::Downloads, cx);
+            self.notify_msg(
+                format!("已导入 {added} 个种子/Metalink 任务（自动由内置 Aria2 调度）"),
+                false,
+                cx,
+            );
+        } else if let Some(err) = last_err {
+            self.notify_msg(format!("导入种子失败: {err}"), true, cx);
         }
     }
 

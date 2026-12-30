@@ -346,9 +346,37 @@ impl AppController {
 
     pub fn submit_task(&self, mut req: DownloadRequest) -> AppResult<TaskId> {
         let cfg = self.config();
+        if let Some(decoded) = parser::decode_thunder_url(&req.url) {
+            req.url = decoded;
+        }
+        if core_model::requires_aria2_compatible_backend(&req.url) {
+            if req.origin == core_model::SourceOrigin::Manual {
+                req.origin = if core_model::is_magnet_url(&req.url)
+                    || core_model::is_torrent_target(&req.url)
+                {
+                    core_model::SourceOrigin::BitTorrent
+                } else if core_model::is_metalink_target(&req.url) {
+                    core_model::SourceOrigin::Metalink
+                } else {
+                    core_model::SourceOrigin::FtpSftp
+                };
+            }
+            if matches!(req.backend, BackendKind::Native | BackendKind::Idm) {
+                req.backend = BackendKind::Aria2;
+            }
+            if core_model::is_magnet_url(&req.url)
+                && req.filename.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                req.filename = Some(parser::extract_magnet_display_name(&req.url));
+            }
+        }
         if req.proxy.is_none() {
             req.proxy = cfg.proxy_url.clone().or_else(|| {
-                if engine_native::is_domestic_direct_host(&req.url) {
+                if core_model::is_magnet_url(&req.url)
+                    || core_model::is_torrent_target(&req.url)
+                    || core_model::is_metalink_target(&req.url)
+                    || engine_native::is_domestic_direct_host(&req.url)
+                {
                     None
                 } else {
                     engine_native::detect_configured_windows_proxy()
@@ -380,7 +408,23 @@ impl AppController {
         } else {
             let state = self.state.clone();
             let storage = self.storage.clone();
+            let sidecars = self.sidecars.clone();
             self.rt.spawn(async move {
+                if let Some(kind) = ManagedEngineKind::from_backend(req.backend) {
+                    let port = engine_adapters::sidecar::endpoint_port(kind, &cfg);
+                    if !engine_adapters::sidecar::is_local_port_open(port) {
+                        if let Err(e) = sidecars.install_and_start(kind, &cfg).await {
+                            task.status = TaskStatus::Failed;
+                            task.error = Some(format!("内置 {} 启动失败: {e}", kind.label()));
+                            task.updated_at = Utc::now();
+                            let _ = storage.upsert_task(&task);
+                            let mut st = state.write();
+                            st.tasks.insert(task.id.clone(), task);
+                            st.version = st.version.wrapping_add(1);
+                            return;
+                        }
+                    }
+                }
                 match dispatch_external(&cfg, &req).await {
                     Ok(res) => {
                         task.status = if matches!(
@@ -468,7 +512,23 @@ impl AppController {
         let req = task.to_request();
         let state = self.state.clone();
         let storage = self.storage.clone();
+        let sidecars = self.sidecars.clone();
         self.rt.spawn(async move {
+            if let Some(kind) = ManagedEngineKind::from_backend(req.backend) {
+                let port = engine_adapters::sidecar::endpoint_port(kind, &cfg);
+                if !engine_adapters::sidecar::is_local_port_open(port) {
+                    if let Err(e) = sidecars.install_and_start(kind, &cfg).await {
+                        task.status = TaskStatus::Failed;
+                        task.error = Some(format!("内置 {} 启动失败: {e}", kind.label()));
+                        task.updated_at = Utc::now();
+                        let _ = storage.upsert_task(&task);
+                        let mut st = state.write();
+                        st.tasks.insert(task.id.clone(), task);
+                        st.version = st.version.wrapping_add(1);
+                        return;
+                    }
+                }
+            }
             if let Some(gid) = task.external_gid.clone() {
                 let res = match task.backend {
                     BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2.clone()).unpause(&gid).await,
@@ -965,6 +1025,27 @@ impl AppController {
                     let now = Utc::now();
                     for (task_id, prog) in updates {
                         if let Some(t) = st.tasks.get_mut(&task_id) {
+                            if let Some(bt_name) = prog.bittorrent_name.as_deref() {
+                                let cur_lower = t.filename.to_ascii_lowercase();
+                                let is_placeholder = cur_lower.starts_with("magnet")
+                                    || cur_lower.starts_with("download_")
+                                    || cur_lower.ends_with(".torrent");
+                                if is_placeholder {
+                                    let sanitized = core_model::sanitize_filename(bt_name);
+                                    if !sanitized.is_empty() {
+                                        t.filename = sanitized;
+                                    }
+                                }
+                            }
+                            if let Some(next_gid) = prog.followed_by {
+                                t.external_gid = Some(next_gid);
+                                t.status = TaskStatus::Downloading;
+                                t.error = Some("已获取 BT 元数据，正在下载文件...".to_string());
+                                t.updated_at = now;
+                                persist_list.push(t.clone());
+                                changed = true;
+                                continue;
+                            }
                             t.status = prog.status;
                             if prog.total_bytes.is_some() {
                                 t.total_bytes = prog.total_bytes;
@@ -981,11 +1062,10 @@ impl AppController {
                             };
                             if prog.status == TaskStatus::Failed {
                                 t.error = prog.error;
-                            } else if t
-                                .error
-                                .as_deref()
-                                .is_some_and(|e| e.starts_with("已推送到 "))
-                            {
+                            } else if t.error.as_deref().is_some_and(|e| {
+                                e.starts_with("已推送到 ")
+                                    || e.starts_with("已获取 BT 元数据")
+                            }) {
                                 t.error = None;
                             }
                             t.updated_at = now;

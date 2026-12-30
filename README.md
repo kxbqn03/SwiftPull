@@ -19,21 +19,34 @@
 | :---: |
 | ![外观与液态玻璃材质设置](docs/screenshots/04-settings.png) |
 
+## 下载打包版本（Releases）
+
+前往 [GitHub Releases](https://github.com/kxbqn03/SwiftPull/releases/latest) 下载开箱即用的 Windows x64 便携版压缩包（`SwiftPull-v0.1.0-windows-x64.zip` 及 `.sha256` 校验文件）：
+
+- 内置 `swiftpull-app.exe`（Release 优化编译，无控制台黑框）与 `engines/aria2c.exe`（BT / 磁力 / Metalink / FTP 开箱即用）。
+- 解压后双击 `swiftpull-app.exe` 即可使用；Gopeed 内置引擎可在软件内「外部引擎管理」页按需一键下载。
+
 ## 核心特性
 
-1. **Apple 液态玻璃 UI 与物理动画**
+1. **全协议通用下载（Universal Download Support）**
+   - 原生支持 **HTTP / HTTPS** 直链、**GitHub Releases** 多源加速（含 `latest.yml` SHA-512 校验）。
+   - 支持 **BitTorrent（`.torrent` 种子文件 & `magnet:` 磁力链接）**、**Metalink（`.metalink` / `.meta4`）**、**FTP / SFTP** 与 **迅雷（`thunder://`）** 链接。
+   - 种子/磁力/Metalink/FTP 自动路由至内置静默 `aria2c.exe` 托管引擎（启用 DHT / LPD / PEX、常见公共 Tracker、`seed-time=0`），并自动完成磁力元数据 `followedBy` GID 无缝交接与实时文件名同步。
+   - 界面提供一键「导入种子」与当前页「粘贴解析」直接下载（不强制跳转标签页）。
+
+2. **Apple 液态玻璃 UI 与物理动画**
    - 基于 `gpui-kit 1.2.0`（`gpui 0.3.0` + `gpui-component 1.2.0` + Full Lucide Icons）直接 GPU 渲染。
    - 接入 Windows DWM 原生玻璃材质实时切换：`液态玻璃`（`Blurred`）、`云母 Mica`（`MicaBackdrop`）、`纯色实底`（`Opaque`），支持深色 / 浅色双主题。
    - 配备 1px 内发光高光折射边（`inset BoxShadow`）、环境漂移光球、页面淡入上滑、弹簧下拉 Toast 胶囊、扫码卡片弹簧浮现、液态流光进度条与呼吸状态灯；全部动画自动遵循系统 `reduce_motion` 设置。
    - Windows GUI 子系统构建，启动与托管子进程全程无黑框。
 
-2. **128 线程自适应限流引擎（Pure Rust）**
+3. **128 线程自适应限流引擎（Pure Rust）**
    - 动态区间窃取（Work-Stealing）分片多线程下载，HTTP/1.1 独立连接池最高支持 **128 并发**，超过 16 线程错峰建连避免瞬时握手风暴。
    - 内置 **AIMD `HTTP 429 / 503` 退避保护**：触发限流自动乘性降并发（每次 `-25%`）并解析 `Retry-After`，稳定后逐步恢复。
    - **老任务热适配新配置**：修改线程数、代理或 GitHub 镜像后，暂停/失败/排队任务立即落库同步，正在下载的任务自动通过 `reload_task()` 零丢进度热重载。
    - 支持双路探测（代理 + 镜像并发）、国内网盘域名直连分流、断点续传、令牌桶限速及 `SHA-256` / `SHA-512(base64)` 校验。
 
-3. **内置无黑框托管多引擎（Sidecar）**
+4. **内置无黑框托管多引擎（Sidecar）**
    - **Native Rust**：内置动态分片引擎，零外部依赖。
    - **Aria2**：自动从 GitHub 官方 Release 拉取并解压 `aria2c.exe`（`1.37.0`），静默托管在 `127.0.0.1:6800/jsonrpc`。
    - **Motrix 兼容端口**：复用同一 `aria2c.exe` 提供 `127.0.0.1:16800/jsonrpc` 兼容端口（免装 Electron 桌面端）。
@@ -41,7 +54,7 @@
    - **IDM**：自动探测本机 `IDMan.exe`，携带自定义请求头时自动导出 `.ef2` 文件。
    - 退出 SwiftPull 时自动清理全部托管子进程，无残留孤儿进程。
 
-4. **LinkSwift 协议桥接与五大网盘解析**
+5. **LinkSwift 协议桥接与五大网盘解析**
    - 内置兼容本地服务（默认 `127.0.0.1:16888`），同时支持 **Aria2 JSON-RPC**（`/jsonrpc`）、**Gopeed REST**（`/api/v1/tasks`）与 **LinkSwift IDM 桥接协议**（`/client/{id}` 长度前缀载荷）。
    - 支持免登录解析 **123云盘 / 蓝奏云** 直链，以及免登录读取 **夸克 / 天翼 / 百度** 分享文件列表（自动从整段分享文字识别 URL 与提取码）。
    - 内置**夸克 / 百度官方扫码登录**（纯 Rust 二维码矩阵 / PNG 渲染与状态轮询），凭据通过 `keyring` 加密保存至 Windows 凭据库（长 Cookie 自动落盘本地混淆存储）。

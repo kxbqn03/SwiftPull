@@ -107,6 +107,9 @@ pub enum SourceOrigin {
     QuarkParser,
     BaiduParser,
     GitHubParser,
+    BitTorrent,
+    Metalink,
+    FtpSftp,
 }
 
 impl SourceOrigin {
@@ -119,8 +122,54 @@ impl SourceOrigin {
             SourceOrigin::QuarkParser => "夸克网盘",
             SourceOrigin::BaiduParser => "百度网盘",
             SourceOrigin::GitHubParser => "GitHub 加速",
+            SourceOrigin::BitTorrent => "BT / 磁力",
+            SourceOrigin::Metalink => "Metalink",
+            SourceOrigin::FtpSftp => "FTP / SFTP",
         }
     }
+}
+
+pub fn is_magnet_url(input: &str) -> bool {
+    let t = input.trim().to_ascii_lowercase();
+    t.starts_with("magnet:?") || t.starts_with("magnet:")
+}
+
+pub fn is_torrent_target(input: &str) -> bool {
+    let t = input.trim();
+    let lower = t.to_ascii_lowercase();
+    let no_query = lower
+        .split('#')
+        .next()
+        .unwrap_or(&lower)
+        .split('?')
+        .next()
+        .unwrap_or(&lower);
+    no_query.ends_with(".torrent")
+}
+
+pub fn is_metalink_target(input: &str) -> bool {
+    let t = input.trim();
+    let lower = t.to_ascii_lowercase();
+    let no_query = lower
+        .split('#')
+        .next()
+        .unwrap_or(&lower)
+        .split('?')
+        .next()
+        .unwrap_or(&lower);
+    no_query.ends_with(".metalink") || no_query.ends_with(".meta4")
+}
+
+pub fn is_ftp_or_sftp_url(input: &str) -> bool {
+    let lower = input.trim().to_ascii_lowercase();
+    lower.starts_with("ftp://") || lower.starts_with("sftp://")
+}
+
+pub fn requires_aria2_compatible_backend(input: &str) -> bool {
+    is_magnet_url(input)
+        || is_torrent_target(input)
+        || is_metalink_target(input)
+        || is_ftp_or_sftp_url(input)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,10 +370,13 @@ impl DownloadTask {
 }
 
 pub fn infer_filename_from_url(url: &str) -> String {
+    if is_magnet_url(url) {
+        return format!("magnet_{}", &new_task_id()[..8]);
+    }
     let without_query = url.split('#').next().unwrap_or(url);
     let without_query = without_query.split('?').next().unwrap_or(without_query);
     let candidate = without_query
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .trim();

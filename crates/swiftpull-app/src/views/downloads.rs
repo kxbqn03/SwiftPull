@@ -62,6 +62,16 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                 })),
                         )
                         .child(
+                            Button::new("btn-import-torrent")
+                                .outline()
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .label("导入种子")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_torrent_files(cx);
+                                })),
+                        )
+                        .child(
                             Button::new("btn-start-all")
                                 .ghost()
                                 .small()

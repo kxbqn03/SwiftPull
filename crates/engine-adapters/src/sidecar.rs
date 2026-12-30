@@ -329,6 +329,14 @@ impl SidecarManager {
                     .arg("--max-connection-per-server=16")
                     .arg("--split=64")
                     .arg("--min-split-size=1M")
+                    .arg("--enable-dht=true")
+                    .arg("--bt-enable-lpd=true")
+                    .arg("--enable-peer-exchange=true")
+                    .arg("--follow-torrent=true")
+                    .arg("--follow-metalink=true")
+                    .arg("--seed-time=0")
+                    .arg("--bt-max-peers=64")
+                    .arg("--bt-tracker=udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,https://tracker.tamersunion.org:443/announce")
                     .arg(format!(
                         "--dir={}",
                         cfg.default_save_dir.to_string_lossy()
