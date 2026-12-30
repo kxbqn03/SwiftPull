@@ -86,6 +86,15 @@ impl TargetBrowser {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Download,
+    Network,
+    Automation,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaHubTab {
     Video,
     Sniffer,
@@ -121,6 +130,7 @@ pub struct SwiftPullApp {
     pub controller: Arc<AppController>,
     pub snapshot: AppSnapshot,
     pub active_page: Page,
+    pub settings_tab: SettingsTab,
     pub task_filter: TaskFilter,
     pub netdisk_tab: NetdiskTab,
     pub toast: Option<Toast>,
@@ -619,6 +629,7 @@ impl SwiftPullApp {
             controller,
             snapshot,
             active_page: initial_page,
+            settings_tab: SettingsTab::General,
             task_filter: TaskFilter::All,
             netdisk_tab: NetdiskTab::ShareLink,
             toast: None,
