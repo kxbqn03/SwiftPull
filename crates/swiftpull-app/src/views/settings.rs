@@ -241,9 +241,9 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                 .outline()
                                 .small()
                                 .icon(IconName::Maximize)
-                                .label("预览右上角小窗 (5s自动消失)")
+                                .label("预览右上角小窗")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_mini_widget_ex(true, cx);
+                                    this.open_mini_widget_ex(cx);
                                 })),
                         ),
                 )
@@ -279,14 +279,74 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                         )
                         .child(
                             Switch::new("cfg-popup-mini")
-                                .label("浏览器点下载时弹出右上角可拖动小窗（不弹主窗，下载完成或队列清空 5 秒后自动消失）")
+                                .label("浏览器点下载时弹出右上角可拖动小窗（不弹主窗，支持一键定位下载文件）")
                                 .checked(app.cfg_popup_mini_on_incoming)
                                 .on_change(cx.listener(|this, v, _, cx| {
                                     this.cfg_popup_mini_on_incoming = *v;
                                     this.save_general_settings(cx);
                                 })),
+                        )
+                        .child(
+                            Switch::new("cfg-mini-autohide")
+                                .label("右上角小窗在下载完成 / 队列为空后自动关闭（关闭此项则常驻桌面，也可在小窗顶部随时切换）")
+                                .checked(app.snapshot.config.mini_auto_hide_on_idle)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_mini_auto_hide = *v;
+                                    this.save_general_settings(cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-delete-with-files")
+                                .label("删除下载记录时默认同时删除本地已下载文件（含临时 .swp / .aria2 / .part 与 BT 目录）")
+                                .checked(app.delete_with_files)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.delete_with_files = *v;
+                                    let mut cfg = this.controller.config();
+                                    cfg.delete_files_on_remove = *v;
+                                    let _ = this.controller.save_config(cfg);
+                                    this.snapshot = this.controller.snapshot();
+                                    cx.notify();
+                                })),
                         ),
-                ),
+                )
+                .when(app.snapshot.config.mini_auto_hide_on_idle, |el| {
+                    let cur_secs = app.snapshot.config.mini_auto_hide_secs;
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("队列完成后小窗自动关闭延迟："),
+                            )
+                            .child(
+                                theme_glass::glass_pill_bar(dark, mat).children(
+                                    [3u64, 5, 10, 30].into_iter().map(|sec| {
+                                        let active = cur_secs == sec;
+                                        Button::new(SharedString::from(format!("cfg-hide-sec-{sec}")))
+                                            .small()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .label(format!("{sec} 秒"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut cfg = this.controller.config();
+                                                cfg.mini_auto_hide_secs = sec;
+                                                let _ = this.controller.save_config(cfg);
+                                                this.snapshot = this.controller.snapshot();
+                                                this.notify_msg(
+                                                    format!("已设置小窗在队列清空 {sec} 秒后自动关闭"),
+                                                    false,
+                                                    cx,
+                                                );
+                                            }))
+                                    }),
+                                ),
+                            ),
+                    )
+                }),
         )
         // Appearance & Liquid Glass Material
         .child(

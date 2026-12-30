@@ -804,6 +804,10 @@ fn default_remote_drop_pin() -> String {
     "2026".to_string()
 }
 
+fn default_mini_hide_secs() -> u64 {
+    5
+}
+
 fn default_queues() -> Vec<DownloadQueueConfig> {
     vec![
         DownloadQueueConfig {
@@ -1257,6 +1261,12 @@ pub struct AppConfig {
     pub start_minimized_to_tray: bool,
     #[serde(default = "default_true")]
     pub popup_mini_on_incoming: bool,
+    #[serde(default = "default_true")]
+    pub mini_auto_hide_on_idle: bool,
+    #[serde(default = "default_mini_hide_secs")]
+    pub mini_auto_hide_secs: u64,
+    #[serde(default = "default_true")]
+    pub delete_files_on_remove: bool,
     #[serde(default)]
     pub auto_launch: bool,
     #[serde(default = "default_true")]
@@ -1334,6 +1344,9 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             start_minimized_to_tray: false,
             popup_mini_on_incoming: true,
+            mini_auto_hide_on_idle: true,
+            mini_auto_hide_secs: 5,
+            delete_files_on_remove: true,
             auto_launch: false,
             prevent_sleep: true,
             clipboard_monitor: false,

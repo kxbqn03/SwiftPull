@@ -246,11 +246,15 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.delete_with_files = !this.delete_with_files;
+                                            let mut cfg = this.controller.config();
+                                            cfg.delete_files_on_remove = this.delete_with_files;
+                                            let _ = this.controller.save_config(cfg);
+                                            this.snapshot = this.controller.snapshot();
                                             this.notify_msg(
                                                 if this.delete_with_files {
-                                                    "删除任务时将同时清理本地文件"
+                                                    "已开启：删除任务时同步删除本地文件（已记住设置）"
                                                 } else {
-                                                    "删除任务时仅移除记录（保留本地文件）"
+                                                    "已切换：删除任务时仅移除记录（保留本地文件）"
                                                 },
                                                 false,
                                                 cx,

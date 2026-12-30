@@ -1256,8 +1256,34 @@ impl AppController {
                 });
             }
             if delete_files {
-                let _ = fs::remove_file(task.part_path());
-                let _ = fs::remove_file(task.final_path());
+                let part = task.part_path();
+                let final_p = task.final_path();
+                let aria2_ctrl = std::path::PathBuf::from(format!("{}.aria2", final_p.to_string_lossy()));
+                let ytdlp_part = std::path::PathBuf::from(format!("{}.part", final_p.to_string_lossy()));
+                let remove_path = |p: &std::path::Path| {
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(p);
+                    } else if p.exists() {
+                        let _ = fs::remove_file(p);
+                    }
+                };
+                remove_path(&part);
+                remove_path(&final_p);
+                remove_path(&aria2_ctrl);
+                remove_path(&ytdlp_part);
+                // Retry once after 250ms in case an active engine handle was still releasing on Windows
+                if part.exists() || final_p.exists() || aria2_ctrl.exists() || ytdlp_part.exists() {
+                    self.rt.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        for p in [part, final_p, aria2_ctrl, ytdlp_part] {
+                            if p.is_dir() {
+                                let _ = fs::remove_dir_all(&p);
+                            } else if p.exists() {
+                                let _ = fs::remove_file(&p);
+                            }
+                        }
+                    });
+                }
             }
         }
         let _ = self.storage.delete_task(id);
@@ -2952,7 +2978,8 @@ impl RpcHost for AppController {
     }
 
     fn remove_task(&self, id: &TaskId) -> Result<(), String> {
-        self.remove_task(id, false).map_err(|e| e.to_string())
+        let del_files = self.config().delete_files_on_remove;
+        self.remove_task(id, del_files).map_err(|e| e.to_string())
     }
 
     fn record_push_log(&self, entry: IncomingPushLog) {
