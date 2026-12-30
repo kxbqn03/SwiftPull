@@ -90,7 +90,7 @@ fn render_video_tab(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("支持 Bilibili / YouTube / 抖音 / Vimeo 等 1000+ 站点；点击下载后立即进入「下载任务」实时显示网速、写入曲线与进度"),
+                        .child("支持 Bilibili / 抖音（可直接粘贴整段口令，免 Cookie 1080P 无水印高速直下）/ YouTube / Vimeo 等 1000+ 站点；下载任务即时显示在「下载任务」"),
                 )
                 .child(
                     h_flex()
@@ -133,7 +133,7 @@ fn render_video_tab(
                 meta_parts.push(format!("时长: {}", format_duration_hms(d)));
             }
             if let Some(vc) = res.view_count {
-                meta_parts.push(format!("播放: {}", format_count_cn(vc)));
+                meta_parts.push(format!("热度/播放: {}", format_count_cn(vc)));
             }
             if let Some(dt) = res.upload_date.as_deref() {
                 meta_parts.push(format!("发布: {dt}"));
@@ -257,9 +257,10 @@ fn render_video_tab(
                             format!("{} ({})", fmt.resolution, fmt.note)
                         };
                         let fext = fmt.ext.clone();
+                        let direct_url = fmt.direct_url.clone();
                         let u = url_for_dl.clone();
                         let t = title_for_dl.clone();
-                        let is_preset = idx < 4;
+                        let is_preset = idx < 4 || direct_url.is_some();
                         theme_glass::glass_row(dark, mat)
                             .items_center()
                             .justify_between()
@@ -314,6 +315,7 @@ fn render_video_tab(
                                             fid.clone(),
                                             flabel.clone(),
                                             fext.clone(),
+                                            direct_url.clone(),
                                             cx,
                                         );
                                     })),

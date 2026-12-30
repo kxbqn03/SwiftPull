@@ -975,6 +975,8 @@ pub struct MediaFormatItem {
     pub tbr_kbps: Option<f64>,
     #[serde(default)]
     pub stream_kind: String,
+    #[serde(default)]
+    pub direct_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1041,8 +1043,50 @@ pub fn is_huggingface_url(input: &str) -> bool {
     lower.contains("huggingface.co/") || lower.contains("hf.co/")
 }
 
+/// Extracts the first HTTP/HTTPS URL embedded anywhere inside a share blurb
+/// (e.g. Douyin / Bilibili mobile copy-paste text) and trims trailing punctuation.
+pub fn extract_first_http_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let start = lower
+        .find("https://")
+        .or_else(|| lower.find("http://"))?;
+    let rest = &trimmed[start..];
+    let end = rest
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '`' | '，' | '。' | '！' | '？' | '；' | '】' | '》' | '）' | '」' | '』'
+                )
+        })
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}'));
+    if candidate.len() > 10 {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn is_douyin_url(input: &str) -> bool {
+    let target = extract_first_http_url(input).unwrap_or_else(|| input.trim().to_string());
+    let lower = target.to_ascii_lowercase();
+    lower.contains("v.douyin.com/")
+        || lower.contains("douyin.com/video/")
+        || lower.contains("douyin.com/note/")
+        || lower.contains("douyin.com/slides/")
+        || lower.contains("iesdouyin.com/share/video/")
+        || lower.contains("iesdouyin.com/share/note/")
+        || lower.contains("iesdouyin.com/share/slides/")
+}
+
 pub fn is_video_site_url(input: &str) -> bool {
-    let lower = input.trim().to_ascii_lowercase();
+    let target = extract_first_http_url(input).unwrap_or_else(|| input.trim().to_string());
+    let lower = target.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return false;
     }
@@ -1054,6 +1098,7 @@ pub fn is_video_site_url(input: &str) -> bool {
         "vimeo.com/",
         "twitch.tv/",
         "douyin.com/",
+        "iesdouyin.com/",
         "tiktok.com/",
         "x.com/",
         "twitter.com/",
@@ -1704,6 +1749,14 @@ mod tests {
         assert!(is_m3u8_url("https://cdn.example.com/live/index.m3u8?token=abc"));
         assert!(is_huggingface_url("https://huggingface.co/meta-llama/Llama-3/resolve/main/model.safetensors"));
         assert!(is_video_site_url("https://www.bilibili.com/video/BV1xx411c7mD"));
+
+        let dy_blurb = "7.92 复制打开抖音，看看【示例作品】测试视频 https://v.douyin.com/AbCdEf12345/ 07/02 uFh:/ h@b.AT :1pm";
+        assert_eq!(
+            extract_first_http_url(dy_blurb).as_deref(),
+            Some("https://v.douyin.com/AbCdEf12345/")
+        );
+        assert!(is_douyin_url(dy_blurb));
+        assert!(is_video_site_url(dy_blurb));
 
         let free = check_disk_free_bytes(&std::env::temp_dir());
         assert!(free.unwrap_or(0) > 0);

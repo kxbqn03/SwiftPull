@@ -1264,6 +1264,18 @@ pub fn is_domestic_direct_host(url: &str) -> bool {
         "aliyundrive.net",
         "139.com",
         "mcloud.139.com",
+        "douyin.com",
+        "iesdouyin.com",
+        "douyinvod.com",
+        "douyinpic.com",
+        "snssdk.com",
+        "zjcdn.com",
+        "byteimg.com",
+        "bilibili.com",
+        "b23.tv",
+        "hdslb.com",
+        "bilivideo.com",
+        "bilivideo.cn",
     ];
     if host.contains("lanzou") {
         return true;

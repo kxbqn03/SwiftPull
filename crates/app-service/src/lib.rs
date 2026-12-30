@@ -783,7 +783,9 @@ impl AppController {
     }
 
     fn launch_task_now(&self, mut task: DownloadTask, cfg: AppConfig) {
-        if task.origin == core_model::SourceOrigin::MediaYtDlp {
+        if task.origin == core_model::SourceOrigin::MediaYtDlp
+            && task.headers.contains_key("x-swiftpull-ytdlp-format")
+        {
             self.spawn_media_ytdlp_worker(task, cfg);
             return;
         }
@@ -906,7 +908,9 @@ impl AppController {
         }
         let _ = self.storage.upsert_task(&task);
 
-        if task.origin == core_model::SourceOrigin::MediaYtDlp {
+        if task.origin == core_model::SourceOrigin::MediaYtDlp
+            && task.headers.contains_key("x-swiftpull-ytdlp-format")
+        {
             if let Some(tok) = self.media_cancels.lock().remove(id) {
                 tok.cancel();
             }
@@ -1288,6 +1292,37 @@ impl AppController {
         input: String,
         extra_headers: HashMap<String, String>,
     ) -> AppResult<ResolvedFile> {
+        if core_model::is_douyin_url(&input) {
+            let probed = engine_adapters::media::probe_douyin_no_watermark(&input).await?;
+            let best = probed
+                .formats
+                .iter()
+                .find(|f| f.direct_url.is_some())
+                .ok_or_else(|| core_model::SwiftPullError::Parser {
+                    parser: "douyin".into(),
+                    message: "未获取到抖音无水印直链".into(),
+                })?;
+            let mut headers = extra_headers;
+            headers
+                .entry("User-Agent".to_string())
+                .or_insert_with(|| engine_adapters::media::DOUYIN_MOBILE_UA.to_string());
+            let base = core_model::sanitize_filename(probed.title.trim());
+            let filename = if base.to_ascii_lowercase().ends_with(&format!(".{}", best.ext)) {
+                base
+            } else {
+                format!("{base}.{}", best.ext)
+            };
+            return Ok(ResolvedFile {
+                url: best.direct_url.clone().unwrap_or_default(),
+                mirror_urls: Vec::new(),
+                filename,
+                size: best.filesize,
+                range_supported: Some(true),
+                headers,
+                expected_hash: None,
+                origin: core_model::SourceOrigin::MediaYtDlp,
+            });
+        }
         let cfg = self.config();
         parser::smart_resolve(
             &input,
@@ -2187,13 +2222,20 @@ impl AppController {
     }
 
     pub async fn probe_media_async(&self, url: String) -> AppResult<MediaProbeResult> {
+        let clean_url = core_model::extract_first_http_url(&url).unwrap_or_else(|| url.trim().to_string());
+        if core_model::is_douyin_url(&clean_url) {
+            return engine_adapters::media::probe_douyin_no_watermark(&clean_url).await;
+        }
         let cfg = self.config();
         let ytdlp = self.sidecars.ensure_ytdlp_exe(&cfg).await?;
-        let proxy = cfg
-            .proxy_url
-            .clone()
-            .or_else(engine_native::detect_configured_windows_proxy);
-        engine_adapters::media::probe_media_with_ytdlp(&ytdlp, &url, proxy.as_deref()).await
+        let proxy = cfg.proxy_url.clone().or_else(|| {
+            if engine_native::is_domestic_direct_host(&clean_url) {
+                None
+            } else {
+                engine_native::detect_configured_windows_proxy()
+            }
+        });
+        engine_adapters::media::probe_media_with_ytdlp(&ytdlp, &clean_url, proxy.as_deref()).await
     }
 
     pub async fn fetch_media_thumbnail_async(
@@ -2216,6 +2258,7 @@ impl AppController {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_media_download_task(
         &self,
         url: String,
@@ -2225,8 +2268,17 @@ impl AppController {
         ext: String,
         embed_subs: bool,
         save_dir: std::path::PathBuf,
+        direct_url: Option<String>,
     ) -> AppResult<TaskId> {
-        let trimmed_url = url.trim().to_string();
+        let trimmed_url = direct_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                core_model::extract_first_http_url(&url).unwrap_or_else(|| url.trim().to_string())
+            });
+        let is_direct = direct_url.as_deref().is_some_and(|s| !s.trim().is_empty());
         if trimmed_url.is_empty() {
             return Err(core_model::SwiftPullError::InvalidInput(
                 "媒体链接不能为空".into(),
@@ -2253,18 +2305,33 @@ impl AppController {
             format!("{base_name}.{final_ext}")
         };
 
-        let mut req = DownloadRequest::new(trimmed_url, save_dir);
+        let cfg = self.config();
+        let mut req = DownloadRequest::new(trimmed_url.clone(), save_dir);
         req.filename = Some(full_filename);
         req.backend = BackendKind::Native;
         req.manual_backend = true;
-        req.threads = 1;
         req.origin = core_model::SourceOrigin::MediaYtDlp;
-        req.headers
-            .insert("x-swiftpull-ytdlp-format".into(), format_id);
-        req.headers.insert(
-            "x-swiftpull-ytdlp-subs".into(),
-            if embed_subs { "1" } else { "0" }.into(),
-        );
+
+        if is_direct {
+            req.threads = cfg.default_threads.clamp(16, 64);
+            req.headers.insert(
+                "User-Agent".into(),
+                engine_adapters::media::DOUYIN_MOBILE_UA.to_string(),
+            );
+            req.proxy = if engine_native::is_domestic_direct_host(&trimmed_url) {
+                None
+            } else {
+                cfg.proxy_url.clone()
+            };
+        } else {
+            req.threads = 1;
+            req.headers
+                .insert("x-swiftpull-ytdlp-format".into(), format_id);
+            req.headers.insert(
+                "x-swiftpull-ytdlp-subs".into(),
+                if embed_subs { "1" } else { "0" }.into(),
+            );
+        }
 
         let task_id = new_task_id();
         let mut task = DownloadTask::from_request(task_id.clone(), req);
@@ -2273,9 +2340,18 @@ impl AppController {
         } else {
             TaskCategory::Video
         };
-        task.route_reason = Some(format!("yt-dlp · {format_label}"));
+        task.filename = core_model::unique_filename_in_dir(&task.save_dir, &task.filename);
+        task.route_reason = Some(if is_direct {
+            format!("抖音无水印直链 · {format_label}")
+        } else {
+            format!("yt-dlp · {format_label}")
+        });
         task.status = TaskStatus::Queued;
-        task.error = Some("已加入下载队列，等待内置 yt-dlp 拉取...".to_string());
+        task.error = if is_direct {
+            None
+        } else {
+            Some("已加入下载队列，等待内置 yt-dlp 拉取...".to_string())
+        };
         self.storage.upsert_task(&task)?;
         {
             let mut st = self.state.write();
@@ -3054,6 +3130,7 @@ mod tests {
                 "mp4".into(),
                 true,
                 dir.clone(),
+                None,
             )
             .unwrap();
         let snap = ctrl.snapshot();

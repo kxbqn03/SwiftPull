@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+pub const DOUYIN_MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
 pub const TRACKER_SOURCES: &[&str] = &[
     "https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/best.txt",
     "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
@@ -150,6 +152,7 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
             fps: None,
             tbr_kbps: None,
             stream_kind: "推荐 · 全设备兼容".to_string(),
+            direct_url: None,
         },
         MediaFormatItem {
             format_id: "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]".to_string(),
@@ -162,6 +165,7 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
             fps: None,
             tbr_kbps: None,
             stream_kind: "均衡 · 全设备兼容".to_string(),
+            direct_url: None,
         },
         MediaFormatItem {
             format_id: "bestvideo+bestaudio/best".to_string(),
@@ -174,6 +178,7 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
             fps: None,
             tbr_kbps: None,
             stream_kind: "高压缩 · 需专业播放器".to_string(),
+            direct_url: None,
         },
         MediaFormatItem {
             format_id: "bestaudio/best".to_string(),
@@ -186,6 +191,7 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
             fps: None,
             tbr_kbps: None,
             stream_kind: "纯音频".to_string(),
+            direct_url: None,
         },
     ];
 
@@ -305,6 +311,7 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
                 fps,
                 tbr_kbps,
                 stream_kind,
+                direct_url: None,
             };
             let score_tbr = tbr_kbps.unwrap_or(0.0);
             let score_sz = filesize.unwrap_or(0);
@@ -335,6 +342,311 @@ pub fn parse_ytdlp_probe_json(url: &str, json_str: &str) -> AppResult<MediaProbe
     })
 }
 
+fn extract_router_data_json(html: &str) -> Option<&str> {
+    let marker = "window._ROUTER_DATA";
+    let idx = html.find(marker)?;
+    let after = &html[idx + marker.len()..];
+    let eq = after.find('=')?;
+    let rest = after[eq + 1..].trim_start();
+    let end = rest.find("</script>")?;
+    let json_raw = rest[..end].trim().trim_end_matches(';').trim();
+    if json_raw.starts_with('{') {
+        Some(json_raw)
+    } else {
+        None
+    }
+}
+
+fn extract_douyin_item_id(url: &str) -> Option<String> {
+    for marker in ["/video/", "/note/", "/slides/", "/share/video/", "/share/note/"] {
+        if let Some(idx) = url.find(marker) {
+            let rest = &url[idx + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 10 {
+                return Some(digits);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_douyin_router_data(page_url: &str, html: &str) -> AppResult<MediaProbeResult> {
+    let json_raw = extract_router_data_json(html).ok_or_else(|| SwiftPullError::Parser {
+        parser: "douyin".into(),
+        message: "未在抖音页面中找到视频数据（作品可能已删除或设为私密）".into(),
+    })?;
+    let v: Value = serde_json::from_str(json_raw).map_err(|e| SwiftPullError::Parser {
+        parser: "douyin".into(),
+        message: format!("解析抖音页面 JSON 失败: {e}"),
+    })?;
+    let loader = v
+        .get("loaderData")
+        .and_then(Value::as_object)
+        .ok_or_else(|| SwiftPullError::Parser {
+            parser: "douyin".into(),
+            message: "抖音 loaderData 缺失".into(),
+        })?;
+    let item = loader
+        .values()
+        .find_map(|entry| {
+            entry
+                .get("videoInfoRes")
+                .and_then(|r| r.get("item_list"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+        })
+        .ok_or_else(|| SwiftPullError::Parser {
+            parser: "douyin".into(),
+            message: "未在抖音响应中找到有效视频条目（作品可能已下架）".into(),
+        })?;
+
+    let raw_desc = item
+        .get("desc")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title = if raw_desc.is_empty() {
+        format!(
+            "抖音视频_{}",
+            item.get("aweme_id")
+                .and_then(Value::as_str)
+                .unwrap_or("douyin")
+        )
+    } else {
+        let first_line = raw_desc.lines().next().unwrap_or(raw_desc).trim();
+        let trimmed: String = first_line.chars().take(80).collect();
+        trimmed
+    };
+    let description = if raw_desc.is_empty() {
+        None
+    } else {
+        let compact = raw_desc
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(compact.chars().take(160).collect())
+    };
+    let uploader = item
+        .get("author")
+        .and_then(|a| a.get("nickname"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let vid_obj = item.get("video").unwrap_or(&Value::Null);
+    let duration_secs = vid_obj
+        .get("duration")
+        .or_else(|| item.get("duration"))
+        .and_then(Value::as_u64)
+        .map(|d| if d > 10_000 { d / 1000 } else { d });
+    let upload_date = item
+        .get("create_time")
+        .and_then(Value::as_i64)
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+        .map(|dt| dt.format("%Y-%m-%d").to_string());
+    let view_count = item
+        .get("statistics")
+        .and_then(|s| s.get("digg_count").or_else(|| s.get("play_count")))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let thumbnail = vid_obj
+        .get("cover")
+        .or_else(|| vid_obj.get("origin_cover"))
+        .and_then(|c| c.get("url_list"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find_map(Value::as_str))
+        .map(ToOwned::to_owned);
+
+    let width = vid_obj.get("width").and_then(Value::as_u64).unwrap_or(1080);
+    let height = vid_obj.get("height").and_then(Value::as_u64).unwrap_or(1920);
+    let mut formats = Vec::new();
+
+    if let Some(raw_play) = vid_obj
+        .get("play_addr")
+        .and_then(|p| p.get("url_list"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find_map(Value::as_str))
+    {
+        let nowm_base = raw_play.replace("/playwm/", "/play/").replace("playwm", "play");
+        let nowm_1080 = if nowm_base.contains("ratio=720p") {
+            Some(nowm_base.replace("ratio=720p", "ratio=1080p"))
+        } else if !nowm_base.contains("ratio=") {
+            Some(format!("{nowm_base}&ratio=1080p"))
+        } else {
+            None
+        };
+        if let Some(u1080) = nowm_1080 {
+            formats.push(MediaFormatItem {
+                format_id: "douyin-1080p-nowm".to_string(),
+                ext: "mp4".to_string(),
+                resolution: format!("1080P 无水印原画 ({width}x{height})"),
+                filesize: None,
+                vcodec: "avc1".to_string(),
+                acodec: "mp4a".to_string(),
+                note: "免 Cookie 抖音直链 · H.264+AAC · 全设备直接可播 · 64~128线程高速下载".to_string(),
+                fps: None,
+                tbr_kbps: None,
+                stream_kind: "推荐 · 无水印直链".to_string(),
+                direct_url: Some(u1080),
+            });
+        }
+        formats.push(MediaFormatItem {
+            format_id: "douyin-720p-nowm".to_string(),
+            ext: "mp4".to_string(),
+            resolution: "720P 无水印高清".to_string(),
+            filesize: None,
+            vcodec: "avc1".to_string(),
+            acodec: "mp4a".to_string(),
+            note: "免 Cookie 抖音直链 · 体积更小 · H.264+AAC 音视频合一".to_string(),
+            fps: None,
+            tbr_kbps: None,
+            stream_kind: "无水印直链".to_string(),
+            direct_url: Some(nowm_base),
+        });
+    }
+
+    if let Some(music_url) = item
+        .get("music")
+        .and_then(|m| m.get("play_url"))
+        .and_then(|p| p.get("url_list"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find_map(Value::as_str))
+    {
+        if !music_url.trim().is_empty() {
+            formats.push(MediaFormatItem {
+                format_id: "douyin-audio".to_string(),
+                ext: "mp3".to_string(),
+                resolution: "作品原声音频".to_string(),
+                filesize: None,
+                vcodec: "none".to_string(),
+                acodec: "mp3".to_string(),
+                note: "抖音背景音乐/原声直链".to_string(),
+                fps: None,
+                tbr_kbps: None,
+                stream_kind: "纯音频".to_string(),
+                direct_url: Some(music_url.to_string()),
+            });
+        }
+    }
+
+    if formats.is_empty() {
+        return Err(SwiftPullError::Parser {
+            parser: "douyin".into(),
+            message: "未提取到可下载的视频流（若为纯图文笔记请检查原作品类型）".into(),
+        });
+    }
+
+    Ok(MediaProbeResult {
+        url: page_url.to_string(),
+        title,
+        uploader,
+        duration_secs,
+        thumbnail,
+        description,
+        upload_date,
+        view_count,
+        formats,
+    })
+}
+
+async fn probe_direct_content_length(client: &Client, url: &str) -> Option<u64> {
+    let resp = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, DOUYIN_MOBILE_UA)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if let Some(cr) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(total) = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok()) {
+            return Some(total);
+        }
+    }
+    resp.content_length()
+}
+
+pub async fn probe_douyin_no_watermark(raw_input: &str) -> AppResult<MediaProbeResult> {
+    let clean_url = core_model::extract_first_http_url(raw_input)
+        .unwrap_or_else(|| raw_input.trim().to_string());
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| SwiftPullError::Network(e.to_string()))?;
+
+    let target_url = if clean_url.to_ascii_lowercase().contains("douyin.com/video/")
+        || clean_url.to_ascii_lowercase().contains("douyin.com/note/")
+    {
+        if let Some(vid) = extract_douyin_item_id(&clean_url) {
+            format!("https://www.iesdouyin.com/share/video/{vid}/")
+        } else {
+            clean_url.clone()
+        }
+    } else {
+        clean_url.clone()
+    };
+
+    let resp = client
+        .get(&target_url)
+        .header(reqwest::header::USER_AGENT, DOUYIN_MOBILE_UA)
+        .send()
+        .await
+        .map_err(|e| SwiftPullError::Network(format!("请求抖音分享页失败: {e}")))?;
+    let final_url = resp.url().to_string();
+    let mut html = resp
+        .text()
+        .await
+        .map_err(|e| SwiftPullError::Network(e.to_string()))?;
+
+    if extract_router_data_json(&html).is_none() {
+        if let Some(vid) = extract_douyin_item_id(&final_url) {
+            let fallback_url = format!("https://www.iesdouyin.com/share/video/{vid}/");
+            if let Ok(r2) = client
+                .get(&fallback_url)
+                .header(reqwest::header::USER_AGENT, DOUYIN_MOBILE_UA)
+                .send()
+                .await
+            {
+                if let Ok(h2) = r2.text().await {
+                    html = h2;
+                }
+            }
+        }
+    }
+
+    let mut probed = parse_douyin_router_data(&clean_url, &html)?;
+    // Concurrently probe real file sizes for direct streams (e.g. 1080p vs 720p)
+    let mut sizes = Vec::with_capacity(probed.formats.len());
+    for f in &probed.formats {
+        if let Some(du) = f.direct_url.as_deref() {
+            sizes.push(probe_direct_content_length(&client, du).await);
+        } else {
+            sizes.push(None);
+        }
+    }
+    for (f, sz) in probed.formats.iter_mut().zip(sizes.into_iter()) {
+        if sz.is_some() {
+            f.filesize = sz;
+        }
+    }
+    // If 1080p failed probe (None) while 720p succeeded, drop the unavailable 1080p entry
+    if probed.formats.len() >= 2
+        && probed.formats[0].format_id == "douyin-1080p-nowm"
+        && probed.formats[0].filesize.is_none()
+        && probed.formats[1].filesize.is_some()
+    {
+        probed.formats.remove(0);
+    }
+    Ok(probed)
+}
+
 pub async fn fetch_thumbnail_bytes(
     url: &str,
     referer: Option<&str>,
@@ -349,13 +661,17 @@ pub async fn fetch_thumbnail_bytes(
     let client = cb
         .build()
         .map_err(|e| SwiftPullError::Network(e.to_string()))?;
-    let mut req = client.get(url).header(
-        reqwest::header::USER_AGENT,
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-    );
+    let ua = if url.contains("douyinpic.com") || url.contains("byteimg.com") {
+        DOUYIN_MOBILE_UA
+    } else {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+    };
+    let mut req = client.get(url).header(reqwest::header::USER_AGENT, ua);
     let eff_ref = if url.contains("hdslb.com") || referer.is_some_and(|r| r.contains("bilibili.com"))
     {
         Some("https://www.bilibili.com/")
+    } else if url.contains("douyinpic.com") {
+        Some("https://www.iesdouyin.com/")
     } else {
         referer
     };
@@ -874,5 +1190,21 @@ mod tests {
 
         let final_p = parse_ytdlp_progress_line("SWP_FILE:D:\\Downloads\\demo.mp4").unwrap();
         assert_eq!(final_p.final_path, Some(PathBuf::from("D:\\Downloads\\demo.mp4")));
+    }
+
+    #[test]
+    fn parses_douyin_router_data_without_watermark() {
+        let html = r#"<html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{"aweme_id":"7718298128029338915","desc":"测试标题 #标签","create_time":1797067800,"author":{"nickname":"测试作者"},"statistics":{"digg_count":79360},"video":{"width":1920,"height":1080,"duration":268800,"cover":{"url_list":["https://p26-sign.douyinpic.com/cover.webp"]},"play_addr":{"url_list":["https://aweme.snssdk.com/aweme/v1/playwm/?line=0&ratio=720p&video_id=abc"]}}}]}}}}</script></html>"#;
+        let res = parse_douyin_router_data("https://v.douyin.com/test123/", html).unwrap();
+        assert_eq!(res.title, "测试标题 #标签");
+        assert_eq!(res.uploader.as_deref(), Some("测试作者"));
+        assert_eq!(res.duration_secs, Some(268));
+        assert_eq!(res.view_count, Some(79360));
+        assert_eq!(res.thumbnail.as_deref(), Some("https://p26-sign.douyinpic.com/cover.webp"));
+        assert_eq!(res.formats.len(), 2);
+        assert!(res.formats[0].direct_url.as_deref().unwrap().contains("/play/?"));
+        assert!(res.formats[0].direct_url.as_deref().unwrap().contains("ratio=1080p"));
+        assert!(!res.formats[0].direct_url.as_deref().unwrap().contains("playwm"));
+        assert!(res.formats[1].direct_url.as_deref().unwrap().contains("ratio=720p"));
     }
 }

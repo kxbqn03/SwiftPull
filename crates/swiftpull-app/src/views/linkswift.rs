@@ -1,4 +1,4 @@
-use crate::app::SwiftPullApp;
+use crate::app::{SwiftPullApp, TargetBrowser};
 use crate::theme_glass;
 use core_model::GlassMaterial;
 use gpui_kit::assets::IconName;
@@ -124,102 +124,156 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                     cx,
                 )),
         )
-        // Ecosystem Integrations: Browser Companion + MCP JSON + Mobile Remote Drop QR
+        // Browser Companion Extension (One-Click Install) + MCP JSON
         .child(
-            h_flex()
-                .w_full()
-                .gap_3()
-                .items_stretch()
+            theme_glass::glass_card(dark, mat)
+                .gap_2p5()
                 .child(
-                    theme_glass::glass_card(dark, mat)
-                        .flex_1()
-                        .gap_2p5()
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Chrome / Edge 浏览器伴侣扩展 & MCP 配置"),
+                                .child("Chrome / Edge 浏览器伴侣扩展（一键安装） & MCP 配置"),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("内置零依赖 Manifest V3 扩展：自动接管大文件下载并透传 Cookie / Referer / UA 至本地 SwiftPull"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(
-                                    Button::new("open-browser-ext")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::FolderOpen)
-                                        .label("打开扩展目录（加载已解压扩展）")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_browser_extension_dir(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("cp-mcp-json")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Copy)
-                                        .label("复制 MCP 配置 JSON")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.copy_to_clipboard(&mcp_json, "MCP JSON 配置", cx);
-                                        })),
-                                ),
-                        ),
+                        .child(Tag::success().outline().child("Manifest V3 零依赖")),
                 )
                 .child(
-                    theme_glass::glass_card(dark, mat)
-                        .flex_1()
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("自动接管浏览器大文件下载并透传 Cookie / Referer / UA 至本地 SwiftPull。点击下方一键安装会自动拉起浏览器扩展页、定位扩展文件夹并复制路径：开启右上角「开发人员模式」后将文件夹直接拖入扩展页或点「加载解压缩的扩展」→ Ctrl+V 即可。"),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
                         .gap_2()
+                        .flex_wrap()
                         .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("手机扫码远程投递（Remote Drop）"),
-                                )
-                                .child(Tag::info().child(format!("PIN: {drop_pin}"))),
+                            Button::new("install-ext-edge")
+                                .primary()
+                                .small()
+                                .icon(IconName::Globe)
+                                .label("一键安装到 Edge")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.install_browser_extension_ui(TargetBrowser::Edge, cx);
+                                })),
                         )
                         .child(
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .child(render_mini_qr(&drop_url))
+                            Button::new("install-ext-chrome")
+                                .primary()
+                                .small()
+                                .icon(IconName::Globe)
+                                .label("一键安装到 Chrome")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.install_browser_extension_ui(TargetBrowser::Chrome, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("open-browser-ext")
+                                .outline()
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .label("打开扩展目录")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_browser_extension_dir(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("cp-ext-path")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Copy)
+                                .label("复制扩展路径")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_browser_extension_dir(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("cp-mcp-json")
+                                .outline()
+                                .small()
+                                .icon(IconName::Copy)
+                                .label("复制 MCP 配置 JSON")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_to_clipboard(&mcp_json, "MCP JSON 配置", cx);
+                                })),
+                        ),
+                ),
+        )
+        // Mobile Remote Drop QR (Full-Width Card — Zero Clipping)
+        .child(
+            theme_glass::glass_card(dark, mat)
+                .gap_2p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("手机扫码远程投递（Remote Drop）"),
+                        )
+                        .child(Tag::info().child(format!("PIN: {drop_pin}"))),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_4()
+                        .items_center()
+                        .child(div().flex_shrink_0().child(render_mini_qr(&drop_url)))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
                                 .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("同一局域网手机扫码打开投递页，粘贴磁力/直链/网盘链接直发电脑下载（需在系统设置开启局域网投递或监听 0.0.0.0）"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .truncate()
-                                                .child(drop_url.clone()),
-                                        )
-                                        .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("同一局域网手机扫码打开投递页，粘贴磁力 / 直链 / 抖音 / 网盘分享链接即可直发本机电脑下载（需在系统设置开启局域网投递或监听 0.0.0.0）。"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().primary)
+                                        .truncate()
+                                        .child(drop_url.clone()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child({
+                                            let u = drop_url.clone();
                                             Button::new("cp-drop-url")
                                                 .outline()
                                                 .small()
                                                 .icon(IconName::Copy)
                                                 .label("复制投递地址")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.copy_to_clipboard(&drop_url, "远程投递地址", cx);
-                                                })),
-                                        ),
+                                                    this.copy_to_clipboard(&u, "远程投递地址", cx);
+                                                }))
+                                        })
+                                        .child({
+                                            let u = drop_url.clone();
+                                            Button::new("open-drop-url")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Globe)
+                                                .label("本机预览投递页")
+                                                .on_click(cx.listener(move |this, _, _, _cx| {
+                                                    this.open_external_url(&u);
+                                                }))
+                                        }),
                                 ),
                         ),
                 ),

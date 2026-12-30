@@ -64,6 +64,28 @@ impl Page {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetBrowser {
+    Edge,
+    Chrome,
+}
+
+impl TargetBrowser {
+    pub fn label(self) -> &'static str {
+        match self {
+            TargetBrowser::Edge => "Edge",
+            TargetBrowser::Chrome => "Chrome",
+        }
+    }
+
+    pub fn extensions_url(self) -> &'static str {
+        match self {
+            TargetBrowser::Edge => "edge://extensions/",
+            TargetBrowser::Chrome => "chrome://extensions/",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaHubTab {
     Video,
     Sniffer,
@@ -1825,7 +1847,7 @@ impl SwiftPullApp {
         self.notify_msg("已弹出桌面液态玻璃悬浮网速胶囊（可拖放种子文件）", false, cx);
     }
 
-    pub fn open_browser_extension_dir(&mut self, cx: &mut Context<Self>) {
+    pub fn locate_browser_extension_dir(&self) -> Option<PathBuf> {
         let mut candidates = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -1835,12 +1857,82 @@ impl SwiftPullApp {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("extensions").join("swiftpull-browser-ext"));
         }
+        candidates.push(PathBuf::from(r"D:\SwiftPull\extensions\swiftpull-browser-ext"));
         candidates.push(PathBuf::from(r"d:\逆向\SwiftPull\extensions\swiftpull-browser-ext"));
-        if let Some(dir) = candidates.into_iter().find(|p| p.exists()) {
+        candidates
+            .into_iter()
+            .find(|p| p.join("manifest.json").is_file())
+    }
+
+    pub fn open_browser_extension_dir(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = self.locate_browser_extension_dir() {
             self.open_folder(&dir);
-            self.notify_msg("已打开浏览器扩展目录，请在 Chrome/Edge 扩展页点击「加载已解压的扩展程序」", false, cx);
+            self.notify_msg(
+                "已打开扩展目录，请拖入浏览器扩展页或点击「加载已解压的扩展程序」",
+                false,
+                cx,
+            );
         } else {
             self.notify_msg("未找到内置扩展目录，请重新下载完整便携包", true, cx);
+        }
+    }
+
+    pub fn copy_browser_extension_dir(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = self.locate_browser_extension_dir() {
+            let s = dir.to_string_lossy().into_owned();
+            self.copy_to_clipboard(&s, "浏览器扩展目录路径", cx);
+        } else {
+            self.notify_msg("未找到内置扩展目录，请重新下载完整便携包", true, cx);
+        }
+    }
+
+    pub fn install_browser_extension_ui(&mut self, browser: TargetBrowser, cx: &mut Context<Self>) {
+        let Some(ext_dir) = self.locate_browser_extension_dir() else {
+            self.notify_msg("未找到内置浏览器扩展目录（extensions/swiftpull-browser-ext）", true, cx);
+            return;
+        };
+        let ext_path_str = ext_dir.to_string_lossy().into_owned();
+        cx.write_to_clipboard(ClipboardItem::new_string(ext_path_str.clone()));
+
+        let Some(browser_exe) = find_windows_browser_exe(browser) else {
+            self.open_folder(&ext_dir);
+            self.notify_msg(
+                format!(
+                    "未检测到本机 {} 安装路径，已复制扩展路径并打开目录，请手动在浏览器扩展页加载",
+                    browser.label()
+                ),
+                true,
+                cx,
+            );
+            return;
+        };
+
+        let mut cmd = std::process::Command::new(&browser_exe);
+        cmd.arg(format!("--load-extension={ext_path_str}"))
+            .arg(browser.extensions_url());
+        match cmd.spawn() {
+            Ok(_) => {
+                // Also open parent folder selecting swiftpull-browser-ext so user can drag-drop directly if browser was already open
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{ext_path_str}"))
+                    .spawn();
+                self.notify_msg(
+                    format!(
+                        "已拉起 {} 扩展页并复制路径！开启「开发人员模式」后将文件夹拖入扩展页或点「加载解压缩的扩展」→ Ctrl+V 即可",
+                        browser.label()
+                    ),
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.open_folder(&ext_dir);
+                self.notify_msg(
+                    format!("启动 {} 失败（已打开扩展目录）: {e}", browser.label()),
+                    true,
+                    cx,
+                );
+            }
         }
     }
 
@@ -2066,6 +2158,7 @@ impl SwiftPullApp {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn download_media_format_ui(
         &mut self,
         url: String,
@@ -2073,6 +2166,7 @@ impl SwiftPullApp {
         format_id: String,
         format_label: String,
         ext: String,
+        direct_url: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let embed_subs = self.media_embed_subs;
@@ -2082,6 +2176,7 @@ impl SwiftPullApp {
         } else {
             cfg.default_save_dir.join("视频影音")
         };
+        let is_direct = direct_url.is_some();
         match self.controller.submit_media_download_task(
             url,
             title,
@@ -2090,11 +2185,20 @@ impl SwiftPullApp {
             ext,
             embed_subs,
             save_dir,
+            direct_url,
         ) {
             Ok(_) => {
                 self.snapshot = self.controller.snapshot();
                 self.switch_page(Page::Downloads, cx);
-                self.notify_msg("已创建媒体下载任务，正在「下载任务」中实时显示进度", false, cx);
+                self.notify_msg(
+                    if is_direct {
+                        "已创建无水印高速多线程任务，正在「下载任务」中实时下载"
+                    } else {
+                        "已创建媒体下载任务，正在「下载任务」中实时显示进度"
+                    },
+                    false,
+                    cx,
+                );
             }
             Err(e) => {
                 self.notify_msg(format!("创建媒体下载任务失败: {e}"), true, cx);
@@ -2745,4 +2849,29 @@ fn detect_gpui_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     } else {
         None
     }
+}
+
+fn find_windows_browser_exe(browser: TargetBrowser) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = match browser {
+        TargetBrowser::Edge => vec![
+            PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        ],
+        TargetBrowser::Chrome => vec![
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ],
+    };
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app);
+        match browser {
+            TargetBrowser::Edge => {
+                candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+            }
+            TargetBrowser::Chrome => {
+                candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
