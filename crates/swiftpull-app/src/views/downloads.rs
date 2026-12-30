@@ -1,7 +1,7 @@
 use crate::app::{Page, SwiftPullApp, TaskFilter};
 use crate::theme_glass;
 use core_model::{
-    BackendKind, DownloadTask, GlassMaterial, SegmentStatus, TaskStatus, format_bytes, format_eta,
+    DownloadTask, GlassMaterial, SegmentStatus, TaskStatus, format_bytes, format_eta,
     format_speed,
 };
 use gpui_kit::assets::IconName;
@@ -11,99 +11,194 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::time::Duration;
 
 pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl IntoElement {
+    let all_tasks = &app.snapshot.tasks;
+    let total_count = all_tasks.len();
+    let active_count = app.snapshot.running_count();
+    let queued_count = app.snapshot.queued_count();
+    let done_count = all_tasks
+        .iter()
+        .filter(|t| matches!(t.status, TaskStatus::Completed | TaskStatus::DispatchedExternal))
+        .count();
+    let fail_count = all_tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Failed)
+        .count();
+
     let tasks = app.filtered_tasks(cx);
     let current_filter = app.task_filter;
-    let default_backend = app.snapshot.config.default_backend;
     let default_threads = app.snapshot.config.default_threads;
+    let max_concurrent = app.snapshot.config.max_concurrent_tasks;
+    let smart_routing = app.snapshot.config.smart_routing;
+    let auto_categorize = app.snapshot.config.auto_categorize;
     let dark = app.dark_mode;
     let mat = app.glass_material;
+    let tokens = theme_glass::tokens(dark, mat);
 
     let mut task_cards: Vec<AnyElement> = Vec::with_capacity(tasks.len());
-    for t in tasks {
-        task_cards.push(render_task_card(t, dark, mat, cx).into_any_element());
+    for (idx, t) in tasks.into_iter().enumerate() {
+        task_cards.push(render_task_card(idx, t, dark, mat, cx).into_any_element());
     }
     let is_empty = task_cards.is_empty();
 
     v_flex()
         .size_full()
         .gap_3()
-        // Toolbar
+        // Hero Smart Omni-Bar
         .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .justify_between()
+            theme_glass::glass_card(dark, mat)
+                .p_3()
+                .gap_2p5()
                 .child(
                     h_flex()
+                        .w_full()
                         .gap_2()
                         .items_center()
+                        .child(div().flex_1().child(Input::new(&app.omni_input)))
                         .child(
-                            Button::new("btn-new-task")
+                            Button::new("btn-omni-go")
                                 .primary()
-                                .small()
-                                .icon(IconName::Plus)
-                                .label("新建任务")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.switch_page(Page::NewTask, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-paste-parse")
-                                .outline()
-                                .small()
-                                .loading(app.paste_resolving)
-                                .icon(IconName::Clipboard)
-                                .label("粘贴解析")
+                                .icon(IconName::Sparkles)
+                                .label("智能下载")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.paste_and_parse(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-import-torrent")
-                                .outline()
-                                .small()
-                                .icon(IconName::FolderOpen)
-                                .label("导入种子")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.import_torrent_files(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-start-all")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Play)
-                                .label("全部开始")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.resume_all();
-                                    this.snapshot = this.controller.snapshot();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-pause-all")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Pause)
-                                .label("全部暂停")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.pause_all();
-                                    this.snapshot = this.controller.snapshot();
-                                    cx.notify();
+                                    this.submit_omni_input(window, cx);
                                 })),
                         ),
                 )
                 .child(
                     h_flex()
-                        .gap_2()
+                        .w_full()
                         .items_center()
-                        .child(div().w(px(230.)).child(Input::new(&app.search_input))),
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("btn-paste-parse")
+                                        .outline()
+                                        .small()
+                                        .loading(app.paste_resolving)
+                                        .icon(IconName::Clipboard)
+                                        .label("粘贴批量")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.paste_and_parse(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-import-torrent")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Magnet)
+                                        .label("导入种子")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.import_torrent_files(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-new-task")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label("高级新建")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.switch_page(Page::NewTask, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-start-all")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Play)
+                                        .label("全部开始")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.resume_all();
+                                            this.snapshot = this.controller.snapshot();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-pause-all")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Pause)
+                                        .label("全部暂停")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.pause_all();
+                                            this.snapshot = this.controller.snapshot();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    Button::new("quick-smart-route")
+                                        .small()
+                                        .when(smart_routing, |b| b.primary())
+                                        .when(!smart_routing, |b| b.ghost())
+                                        .icon(IconName::Cpu)
+                                        .label("智能路由")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let cfg = this.controller.config();
+                                            let next = !cfg.smart_routing;
+                                            let _ = this.controller.set_smart_flags(
+                                                next,
+                                                cfg.auto_categorize,
+                                                cfg.auto_failover,
+                                            );
+                                            this.cfg_smart_routing = next;
+                                            this.snapshot = this.controller.snapshot();
+                                            this.notify_msg(
+                                                if next {
+                                                    "已开启智能路由（按协议/站点自动切换最优引擎与线程）"
+                                                } else {
+                                                    "已关闭智能路由（改为按手动选择引擎）"
+                                                },
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("quick-auto-cat")
+                                        .small()
+                                        .when(auto_categorize, |b| b.outline())
+                                        .when(!auto_categorize, |b| b.ghost())
+                                        .icon(IconName::Layers)
+                                        .label("自动分类")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let cfg = this.controller.config();
+                                            let next = !cfg.auto_categorize;
+                                            let _ = this.controller.set_smart_flags(
+                                                cfg.smart_routing,
+                                                next,
+                                                cfg.auto_failover,
+                                            );
+                                            this.cfg_auto_categorize = next;
+                                            this.snapshot = this.controller.snapshot();
+                                            this.notify_msg(
+                                                if next {
+                                                    "已开启自动分类（自动归档至软件/视频/压缩包/BT种子等子目录）"
+                                                } else {
+                                                    "已关闭自动分类"
+                                                },
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
                 ),
         )
-        // Frosted Pill Bars: Filter Tabs + Default Thread & Engine Selector
+        // Architectural Control Strip: Filter Tabs | Parallelism & Threads | Search
         .child(
             h_flex()
                 .w_full()
@@ -113,10 +208,41 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                 .gap_2()
                 .child(
                     theme_glass::glass_pill_bar(dark, mat)
-                        .child(filter_chip("flt-all", "全部", TaskFilter::All, current_filter, cx))
-                        .child(filter_chip("flt-act", "下载中", TaskFilter::Active, current_filter, cx))
-                        .child(filter_chip("flt-done", "已完成", TaskFilter::Completed, current_filter, cx))
-                        .child(filter_chip("flt-fail", "失败", TaskFilter::Failed, current_filter, cx)),
+                        .child(filter_chip(
+                            "flt-all",
+                            format!("全部 {total_count}"),
+                            TaskFilter::All,
+                            current_filter,
+                            cx,
+                        ))
+                        .child(filter_chip(
+                            "flt-act",
+                            format!("进行中 {active_count}"),
+                            TaskFilter::Active,
+                            current_filter,
+                            cx,
+                        ))
+                        .child(filter_chip(
+                            "flt-q",
+                            format!("排队 {queued_count}"),
+                            TaskFilter::Queued,
+                            current_filter,
+                            cx,
+                        ))
+                        .child(filter_chip(
+                            "flt-done",
+                            format!("完成 {done_count}"),
+                            TaskFilter::Completed,
+                            current_filter,
+                            cx,
+                        ))
+                        .child(filter_chip(
+                            "flt-fail",
+                            format!("失败 {fail_count}"),
+                            TaskFilter::Failed,
+                            current_filter,
+                            cx,
+                        )),
                 )
                 .child(
                     h_flex()
@@ -132,7 +258,39 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                         .pr_1()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("默认线程:"),
+                                        .child("并行:"),
+                                )
+                                .children([1usize, 3, 5, 8].into_iter().map(|c| {
+                                    let is_sel = c == max_concurrent;
+                                    Button::new(SharedString::from(format!("conc-{c}")))
+                                        .small()
+                                        .when(is_sel, |btn| btn.primary())
+                                        .when(!is_sel, |btn| btn.ghost())
+                                        .label(format!("{c}"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let _ = this.controller.set_max_concurrent(c);
+                                            this.cfg_concurrent_input.update(cx, |s, cx| {
+                                                s.set_value(c.to_string(), window, cx);
+                                            });
+                                            this.snapshot = this.controller.snapshot();
+                                            this.notify_msg(
+                                                format!("队列最大并行下载数已调整为 {c}，排队任务将自动补位"),
+                                                false,
+                                                cx,
+                                            );
+                                        }))
+                                })),
+                        )
+                        .child(
+                            theme_glass::glass_pill_bar(dark, mat)
+                                .items_center()
+                                .px_2()
+                                .child(
+                                    div()
+                                        .pr_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("线程:"),
                                 )
                                 .children([16u8, 32, 64, 128].into_iter().map(|t| {
                                     let is_sel = t == default_threads;
@@ -151,78 +309,69 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                             });
                                             this.snapshot = this.controller.snapshot();
                                             this.notify_msg(
-                                                format!("默认线程已切换为 {t}，现有任务已自动应用新配置"),
+                                                format!("默认线程已切换为 {t}，现有未完成任务已热适配"),
                                                 false,
                                                 cx,
                                             );
                                         }))
                                 })),
                         )
-                        .child(
-                            theme_glass::glass_pill_bar(dark, mat)
-                                .items_center()
-                                .px_2()
-                                .child(
-                                    div()
-                                        .pr_1()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("RPC 引擎:"),
-                                )
-                                .children(BackendKind::ALL.into_iter().map(|b| {
-                                    let is_sel = b == default_backend;
-                                    Button::new(SharedString::from(format!("def-be-{}", b.short_label())))
-                                        .small()
-                                        .when(is_sel, |btn| btn.primary())
-                                        .when(!is_sel, |btn| btn.ghost())
-                                        .label(b.short_label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let mut cfg = this.controller.config();
-                                            cfg.default_backend = b;
-                                            let _ = this.controller.save_config(cfg);
-                                            this.snapshot = this.controller.snapshot();
-                                            this.notify_msg(
-                                                format!("LinkSwift 推送默认将由 {} 处理", b.label()),
-                                                false,
-                                                cx,
-                                            );
-                                        }))
-                                })),
-                        ),
+                        .child(div().w(px(190.)).child(Input::new(&app.search_input))),
                 ),
         )
-        // Task List
+        // Task List / Refined Empty State
         .child(
             v_flex()
                 .id("task-list-scroll")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .gap_3()
+                .gap_2p5()
                 .when(is_empty, |el| {
                     el.child(
                         theme_glass::glass_card(dark, mat)
                             .w_full()
-                            .py_16()
-                            .gap_2p5()
+                            .py_12()
+                            .gap_3()
                             .items_center()
                             .justify_center()
                             .child(
                                 div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(IconName::Download),
+                                    .w(px(48.))
+                                    .h(px(48.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_2xl()
+                                    .border_1()
+                                    .border_color(tokens.border_active)
+                                    .bg(tokens.accent_start.opacity(0.12))
+                                    .text_color(tokens.accent_start)
+                                    .child(IconName::Sparkles),
                             )
                             .child(
                                 div()
                                     .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("暂无下载任务"),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("智能调度引擎已就绪"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("点击「新建任务」输入直链，或在浏览器通过 LinkSwift 一键推送至此"),
+                                    .child("在上方粘贴任意链接（支持多行批量）、magnet: 磁力、.torrent 种子、thunder:// 或网盘分享文字，自动选最优引擎、分类归档并排队并行下载"),
+                            )
+                            .child(
+                                h_flex()
+                                    .pt_1()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .child(Tag::info().outline().child("HTTP / HTTPS · 128T"))
+                                    .child(Tag::info().outline().child("BT / 磁力 · Aria2 DHT"))
+                                    .child(Tag::info().outline().child("GitHub · 双路竞速"))
+                                    .child(Tag::info().outline().child("五大网盘 · 直连 AIMD"))
+                                    .child(Tag::info().outline().child("故障自动切换引擎")),
                             ),
                     )
                 })
@@ -232,7 +381,7 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
 
 fn filter_chip(
     id: &'static str,
-    label: &'static str,
+    label: String,
     target: TaskFilter,
     current: TaskFilter,
     cx: &mut Context<SwiftPullApp>,
@@ -250,6 +399,7 @@ fn filter_chip(
 }
 
 fn render_task_card(
+    idx: usize,
     task: DownloadTask,
     dark: bool,
     mat: GlassMaterial,
@@ -257,14 +407,21 @@ fn render_task_card(
 ) -> AnyElement {
     let pct = (task.progress_ratio() * 100.0).clamp(0.0, 100.0);
     let task_id_toggle = task.id.clone();
+    let task_id_pri = task.id.clone();
+    let task_id_now = task.id.clone();
     let task_id_del = task.id.clone();
     let save_dir = task.save_dir.clone();
+    let folder_hint = save_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let status = task.status;
     let tokens = theme_glass::tokens(dark, mat);
 
     let status_tag = match status {
         TaskStatus::Completed => Tag::success().child(status.label()),
         TaskStatus::Failed => Tag::danger().child(status.label()),
+        TaskStatus::Queued => Tag::warning().child(status.label()),
         TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Verifying => {
             Tag::primary().child(status.label())
         }
@@ -281,163 +438,251 @@ fn render_task_card(
         None => format_bytes(task.downloaded_bytes),
     };
 
-    theme_glass::glass_task_card(dark, mat, status.is_active())
-        // Top row: filename + tags + actions
+    let is_indeterminate = matches!(status, TaskStatus::Probing)
+        || (status == TaskStatus::Downloading && task.total_bytes.is_none());
+    let is_running = matches!(
+        status,
+        TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::Verifying
+    );
+    let enter_ms = 180u64 + (idx.min(6) as u64) * 32;
+
+    h_flex()
+        .w_full()
+        .gap_3()
+        .items_start()
+        .child(theme_glass::render_category_badge(task.category, dark))
         .child(
-            h_flex()
-                .w_full()
+            v_flex()
+                .flex_1()
+                .min_w_0()
                 .gap_2()
-                .items_center()
-                .justify_between()
+                // Top row: filename + badges + actions
                 .child(
                     h_flex()
-                        .min_w_0()
-                        .flex_1()
+                        .w_full()
                         .gap_2()
                         .items_center()
+                        .justify_between()
                         .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(task.filename.clone()),
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .truncate()
+                                                .child(task.filename.clone()),
+                                        )
+                                        .child(status_tag)
+                                        .child(Tag::secondary().outline().child(task.backend.short_label())),
+                                )
+                                .when_some(task.route_reason.clone(), |el, reason| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(reason),
+                                    )
+                                }),
                         )
-                        .child(status_tag)
-                        .child(Tag::secondary().outline().child(task.backend.short_label()))
-                        .child(Tag::info().outline().child(task.origin.label())),
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .when(status == TaskStatus::Queued, |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!("act-pri-{}", task.id)))
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::ArrowUpToLine)
+                                            .label("置顶")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.controller.prioritize_task(&task_id_pri);
+                                                this.snapshot = this.controller.snapshot();
+                                                this.notify_msg("已置顶排队优先级", false, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("act-now-{}", task.id)))
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Play)
+                                            .label("立即")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.controller.force_start_task(&task_id_now);
+                                                this.snapshot = this.controller.snapshot();
+                                                this.notify_msg("已插队立即开始下载", false, cx);
+                                            })),
+                                    )
+                                })
+                                .when(status != TaskStatus::Completed && status != TaskStatus::Queued, |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!("act-tog-{}", task.id)))
+                                            .ghost()
+                                            .small()
+                                            .icon(if is_running {
+                                                IconName::Pause
+                                            } else {
+                                                IconName::Play
+                                            })
+                                            .label(if is_running {
+                                                "暂停"
+                                            } else if status == TaskStatus::Failed {
+                                                "重试"
+                                            } else {
+                                                "继续"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pause_or_resume(task_id_toggle.clone(), status, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new(SharedString::from(format!("act-dir-{}", task.id)))
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::FolderOpen)
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.open_folder(&save_dir);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("act-del-{}", task.id)))
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Trash)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_task(task_id_del.clone(), cx);
+                                        })),
+                                ),
+                        ),
                 )
+                // Precision Liquid Progress Bar (scanner for indeterminate/BT metadata!)
+                .child(theme_glass::render_liquid_progress(
+                    &task.id,
+                    pct,
+                    status,
+                    is_indeterminate,
+                    dark,
+                ))
+                // Sleek 32-slot segment heatmap for Native tasks
+                .when(!task.segments.is_empty(), |el| {
+                    let max_show = 32usize;
+                    let segs = &task.segments;
+                    let total = segs.len();
+                    let count = total.min(max_show);
+                    let mut visual = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let start_idx = i * total / count;
+                        let end_idx = ((i + 1) * total / count).max(start_idx + 1).min(total);
+                        let bucket = &segs[start_idx..end_idx];
+                        let color = if bucket.iter().any(|s| s.status == SegmentStatus::Failed) {
+                            cx.theme().danger
+                        } else if bucket.iter().any(|s| s.status == SegmentStatus::Active) {
+                            tokens.accent_start
+                        } else if bucket.iter().all(|s| s.status == SegmentStatus::Done) {
+                            Hsla::from(rgb(0x10b981))
+                        } else {
+                            Hsla::from(rgba(if dark { 0xffffff14 } else { 0x0f172a14 }))
+                        };
+                        visual.push(div().flex_1().h(px(3.)).rounded_full().bg(color));
+                    }
+                    el.child(h_flex().w_full().gap_0p5().children(visual))
+                })
+                // Bottom telemetry row
                 .child(
                     h_flex()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .when(status != TaskStatus::Completed, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!("act-tog-{}", task.id)))
-                                    .ghost()
-                                    .small()
-                                    .icon(if status.is_active() {
-                                        IconName::Pause
-                                    } else {
-                                        IconName::Play
-                                    })
-                                    .label(if status.is_active() {
-                                        "暂停"
-                                    } else if status == TaskStatus::Failed {
-                                        "重试"
-                                    } else {
-                                        "继续"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.pause_or_resume(task_id_toggle.clone(), status, cx);
-                                    })),
-                            )
-                        })
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
                         .child(
-                            Button::new(SharedString::from(format!("act-dir-{}", task.id)))
-                                .ghost()
-                                .small()
-                                .icon(IconName::FolderOpen)
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.open_folder(&save_dir);
-                                })),
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(if is_indeterminate {
+                                    "探测中".to_string()
+                                } else {
+                                    format!("{pct:.1}%")
+                                })
+                                .child(size_text)
+                                .when(task.active_threads > 0, |el| {
+                                    el.child(format!("{}/{} 线程", task.active_threads, task.threads))
+                                })
+                                .when(!folder_hint.is_empty(), |el| el.child(folder_hint))
+                                .when(!task.mirror_urls.is_empty(), |el| {
+                                    el.child(format!("+{} 镜像", task.mirror_urls.len()))
+                                }),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("act-del-{}", task.id)))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Trash)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_task(task_id_del.clone(), cx);
-                                })),
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .when(status == TaskStatus::Downloading && task.speed_bps > 0, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(theme_glass::render_pulse_dot(
+                                                SharedString::from(format!("dl-dot-{}", task.id)),
+                                                tokens.accent_start,
+                                                true,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(tokens.accent_start)
+                                                    .child(format_speed(task.speed_bps)),
+                                            ),
+                                    )
+                                    .child(format!("ETA {}", format_eta(task.eta_secs)))
+                                })
+                                .when_some(task.error.clone(), |el, msg| {
+                                    el.child(
+                                        div()
+                                            .max_w(px(340.))
+                                            .truncate()
+                                            .text_color(if status == TaskStatus::Failed {
+                                                cx.theme().danger
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(msg),
+                                    )
+                                }),
                         ),
                 ),
         )
-        // Liquid Glass Shimmer Progress Bar
-        .child(theme_glass::render_liquid_progress(
-            &task.id, pct, status, dark,
-        ))
-        // Mini segment chunk visualization strip (bucketed across all segments)
-        .when(!task.segments.is_empty(), |el| {
-            let max_show = 48usize;
-            let segs = &task.segments;
-            let total = segs.len();
-            let count = total.min(max_show);
-            let mut visual = Vec::with_capacity(count);
-            for i in 0..count {
-                let start_idx = i * total / count;
-                let end_idx = ((i + 1) * total / count).max(start_idx + 1).min(total);
-                let bucket = &segs[start_idx..end_idx];
-                let color = if bucket.iter().any(|s| s.status == SegmentStatus::Failed) {
-                    cx.theme().danger
-                } else if bucket.iter().any(|s| s.status == SegmentStatus::Active) {
-                    tokens.accent_start
-                } else if bucket.iter().all(|s| s.status == SegmentStatus::Done) {
-                    Hsla::from(rgb(0x10b981))
-                } else {
-                    Hsla::from(rgba(if dark { 0xffffff1c } else { 0x0f172a18 }))
-                };
-                visual.push(div().flex_1().h(px(5.)).rounded_full().bg(color));
-            }
-            el.child(h_flex().w_full().gap_0p5().children(visual))
+        .px_4()
+        .py_3p5()
+        .rounded_2xl()
+        .border_1()
+        .border_color(if is_running {
+            tokens.border_active
+        } else {
+            tokens.border
         })
-        // Bottom stats row
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .child(format!("{pct:.1}%"))
-                        .child(size_text)
-                        .when(task.active_threads > 0, |el| {
-                            el.child(format!("{}/{} 线程", task.active_threads, task.threads))
-                        })
-                        .when(!task.mirror_urls.is_empty(), |el| {
-                            el.child(format!("+{} 镜像源", task.mirror_urls.len()))
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .when(status == TaskStatus::Downloading, |el| {
-                            el.child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(theme_glass::render_pulse_dot(
-                                        SharedString::from(format!("dl-dot-{}", task.id)),
-                                        tokens.accent_start,
-                                        true,
-                                    ))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(tokens.accent_start)
-                                            .child(format_speed(task.speed_bps)),
-                                    ),
-                            )
-                            .child(format!("剩余 {}", format_eta(task.eta_secs)))
-                        })
-                        .when_some(task.error.clone(), |el, msg| {
-                            el.child(
-                                div()
-                                    .max_w(px(360.))
-                                    .truncate()
-                                    .text_color(if status == TaskStatus::Failed {
-                                        cx.theme().danger
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
-                                    .child(msg),
-                            )
-                        }),
-                ),
+        .bg(tokens.card_bg)
+        .shadow(tokens.card_shadows)
+        .hover(move |s| {
+            s.border_color(tokens.border_strong)
+                .bg(tokens.card_hover_bg)
+        })
+        .with_animation(
+            SharedString::from(format!("card-in-{}-{idx}", task.id)),
+            Animation::new(Duration::from_millis(enter_ms))
+                .with_easing(ease_out_quint()),
+            |el, t| el.opacity(0.25 + 0.75 * t).mt(px((1.0 - t) * 8.0)),
         )
         .into_any_element()
 }

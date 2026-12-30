@@ -2,7 +2,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use core_model::{
     AppConfig, AppResult, BackendKind, DownloadTask, HashSpec, IncomingPushLog, SegmentState,
-    SegmentStatus, SourceOrigin, SwiftPullError, TaskId, TaskStatus,
+    SegmentStatus, SourceOrigin, SwiftPullError, TaskCategory, TaskId, TaskStatus,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -81,7 +81,11 @@ impl Storage {
                 external_gid TEXT,
                 error TEXT,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'other',
+                priority INTEGER NOT NULL DEFAULT 0,
+                route_reason TEXT,
+                auto_failover_count INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS segments (
@@ -108,6 +112,34 @@ impl Storage {
             ",
         )
         .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+
+        // Idempotent column migrations for existing v0.1.x databases
+        let mut existing_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(tasks)")
+                .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+            for r in rows {
+                if let Ok(name) = r {
+                    existing_cols.insert(name);
+                }
+            }
+        }
+        let migrations = [
+            ("category", "ALTER TABLE tasks ADD COLUMN category TEXT NOT NULL DEFAULT 'other'"),
+            ("priority", "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"),
+            ("route_reason", "ALTER TABLE tasks ADD COLUMN route_reason TEXT"),
+            ("auto_failover_count", "ALTER TABLE tasks ADD COLUMN auto_failover_count INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (col, sql) in migrations {
+            if !existing_cols.contains(col) {
+                conn.execute(sql, [])
+                    .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+            }
+        }
         Ok(())
     }
 
@@ -126,6 +158,7 @@ impl Storage {
         let backend_str = enum_to_string(&task.backend)?;
         let origin_str = enum_to_string(&task.origin)?;
         let status_str = enum_to_string(&task.status)?;
+        let category_str = enum_to_string(&task.category)?;
 
         conn.execute(
             "
@@ -133,8 +166,9 @@ impl Storage {
                 id, url, mirror_urls_json, filename, save_dir, headers_json, threads,
                 backend, origin, proxy, expected_hash_json, status, total_bytes,
                 downloaded_bytes, speed_bps, eta_secs, active_threads, etag,
-                last_modified, range_supported, external_gid, error, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                last_modified, range_supported, external_gid, error, created_at, updated_at,
+                category, priority, route_reason, auto_failover_count
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 mirror_urls_json = excluded.mirror_urls_json,
@@ -157,7 +191,11 @@ impl Storage {
                 range_supported = excluded.range_supported,
                 external_gid = excluded.external_gid,
                 error = excluded.error,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                category = excluded.category,
+                priority = excluded.priority,
+                route_reason = excluded.route_reason,
+                auto_failover_count = excluded.auto_failover_count
             ",
             params![
                 task.id,
@@ -184,9 +222,14 @@ impl Storage {
                 task.error,
                 task.created_at.to_rfc3339(),
                 task.updated_at.to_rfc3339(),
+                category_str,
+                task.priority as i64,
+                task.route_reason,
+                task.auto_failover_count as i64,
             ],
         )
         .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+
         Ok(())
     }
 
@@ -219,6 +262,7 @@ impl Storage {
         }
         tx.commit()
             .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+
         Ok(())
     }
 
@@ -259,7 +303,8 @@ impl Storage {
                     "SELECT id, url, mirror_urls_json, filename, save_dir, headers_json, threads,
                             backend, origin, proxy, expected_hash_json, status, total_bytes,
                             downloaded_bytes, speed_bps, eta_secs, active_threads, etag,
-                            last_modified, range_supported, external_gid, error, created_at, updated_at
+                            last_modified, range_supported, external_gid, error, created_at, updated_at,
+                            category, priority, route_reason, auto_failover_count
                      FROM tasks WHERE id = ?1",
                 )
                 .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
@@ -283,7 +328,8 @@ impl Storage {
                     "SELECT id, url, mirror_urls_json, filename, save_dir, headers_json, threads,
                             backend, origin, proxy, expected_hash_json, status, total_bytes,
                             downloaded_bytes, speed_bps, eta_secs, active_threads, etag,
-                            last_modified, range_supported, external_gid, error, created_at, updated_at
+                            last_modified, range_supported, external_gid, error, created_at, updated_at,
+                            category, priority, route_reason, auto_failover_count
                      FROM tasks ORDER BY created_at DESC",
                 )
                 .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
@@ -306,6 +352,7 @@ impl Storage {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])
             .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+
         Ok(())
     }
 
@@ -327,6 +374,7 @@ impl Storage {
             ],
         )
         .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+
         Ok(())
     }
 
@@ -381,6 +429,11 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
     let expected_hash: Option<HashSpec> =
         expected_hash_json.and_then(|s| serde_json::from_str(&s).ok());
     let status: TaskStatus = string_to_enum(&status_str).unwrap_or(TaskStatus::Paused);
+    let category_str: String = row.get(24)?;
+    let category: TaskCategory = string_to_enum(&category_str).unwrap_or(TaskCategory::Other);
+    let priority: i32 = row.get::<_, i64>(25)? as i32;
+    let route_reason: Option<String> = row.get(26)?;
+    let auto_failover_count: u8 = row.get::<_, i64>(27)? as u8;
 
     Ok(DownloadTask {
         id: row.get(0)?,
@@ -392,6 +445,10 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
         threads: row.get::<_, i64>(6)? as u8,
         backend,
         origin,
+        category,
+        priority,
+        route_reason,
+        auto_failover_count,
         proxy: row.get(9)?,
         expected_hash,
         status,
@@ -551,6 +608,7 @@ impl SecretStore {
         let encoded = base64::engine::general_purpose::STANDARD.encode(xored);
         fs::write(&self.fallback_path, encoded)
             .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
+
         Ok(())
     }
 

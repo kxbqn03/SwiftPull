@@ -56,6 +56,7 @@ impl Page {
 pub enum TaskFilter {
     All,
     Active,
+    Queued,
     Completed,
     Failed,
 }
@@ -90,6 +91,7 @@ pub struct SwiftPullApp {
 
     // Downloads view inputs
     pub search_input: Entity<InputState>,
+    pub omni_input: Entity<InputState>,
 
     // New Task / Smart Parse view state
     pub url_input: Entity<InputState>,
@@ -105,6 +107,7 @@ pub struct SwiftPullApp {
     pub resolved_origin: SourceOrigin,
     pub selected_threads: u8,
     pub selected_backend: BackendKind,
+    pub manual_backend_selected: bool,
     pub is_resolving: bool,
     pub paste_resolving: bool,
 
@@ -156,6 +159,9 @@ pub struct SwiftPullApp {
     pub cfg_github_mirrors_input: Entity<InputState>,
     pub cfg_rpc_enabled: bool,
     pub cfg_auto_update: bool,
+    pub cfg_smart_routing: bool,
+    pub cfg_auto_categorize: bool,
+    pub cfg_auto_failover: bool,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -177,7 +183,11 @@ impl SwiftPullApp {
             .unwrap_or_default();
 
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名、URL 或来源..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名、类型或来源..."));
+        let omni_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴任意链接、magnet: 磁力、.torrent、thunder://、网盘分享或批量多行链接...")
+        });
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("输入 HTTP/HTTPS、magnet: 磁力、.torrent 路径、FTP/SFTP、thunder:// 或 LinkSwift 命令")
@@ -366,6 +376,7 @@ impl SwiftPullApp {
             page_anim_seq: 0,
             toast_anim_seq: 0,
             search_input,
+            omni_input,
             url_input,
             filename_input,
             save_dir_input,
@@ -379,6 +390,7 @@ impl SwiftPullApp {
             resolved_origin: SourceOrigin::Manual,
             selected_threads: cfg.default_threads,
             selected_backend: cfg.default_backend,
+            manual_backend_selected: false,
             is_resolving: false,
             paste_resolving: false,
             share_text_input,
@@ -424,6 +436,9 @@ impl SwiftPullApp {
             cfg_github_mirrors_input,
             cfg_rpc_enabled: cfg.rpc_enabled,
             cfg_auto_update: cfg.auto_check_updates,
+            cfg_smart_routing: cfg.smart_routing,
+            cfg_auto_categorize: cfg.auto_categorize,
+            cfg_auto_failover: cfg.auto_failover,
             _subscriptions: vec![search_sub],
         }
     }
@@ -467,6 +482,17 @@ impl SwiftPullApp {
         }
     }
 
+    pub fn submit_omni_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.omni_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.paste_and_parse(window, cx);
+            return;
+        }
+        self.omni_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.ingest_smart_text(raw, window, cx);
+    }
+
     pub fn paste_and_parse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.paste_resolving {
             return;
@@ -480,13 +506,39 @@ impl SwiftPullApp {
             self.notify_msg("剪贴板为空或无法读取文本", true, cx);
             return;
         }
+        self.ingest_smart_text(raw, window, cx);
+    }
 
+    fn ingest_smart_text(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
+        let items = parser::split_batch_inputs(&raw);
+        if items.len() > 1 {
+            let cfg = self.controller.config();
+            let mut added = 0usize;
+            for item in items {
+                let mut req = DownloadRequest::new(item, cfg.default_save_dir.clone());
+                req.threads = cfg.default_threads;
+                req.backend = cfg.default_backend;
+                req.manual_backend = false;
+                if self.controller.submit_task(req).is_ok() {
+                    added += 1;
+                }
+            }
+            self.snapshot = self.controller.snapshot();
+            self.notify_msg(
+                format!("已智能识别并入队 {added} 个任务（自动路由最优引擎与分类目录）"),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        let single = items.into_iter().next().unwrap_or(raw);
         self.paste_resolving = true;
-        self.notify_msg("正在解析剪贴板链接并开始下载...", false, cx);
+        self.notify_msg("正在智能识别链接并分配最优引擎...", false, cx);
 
         let ctrl = self.controller.clone();
         let backend = ctrl.config().default_backend;
-        let is_share = parser::share::is_netdisk_share_url(&raw);
+        let is_share = parser::share::is_netdisk_share_url(&single);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         enum PasteOutcome {
@@ -498,18 +550,14 @@ impl SwiftPullApp {
 
         ctrl.runtime().spawn(async move {
             let outcome = if is_share {
-                match ctrl.parse_share_link_async(raw, None).await {
+                match ctrl.parse_share_link_async(single, None).await {
                     Ok(parsed) => {
                         let files: Vec<ShareFileItem> =
                             parsed.items.iter().filter(|it| !it.is_dir).cloned().collect();
                         if files.len() == 1 {
                             match ctrl.resolve_share_item_async(files[0].clone()).await {
                                 Ok(resolved) => PasteOutcome::ShareSingle(Ok(resolved)),
-                                Err(e) => {
-                                    // Keep share result ready in case user needs to log in
-                                    let _ = e;
-                                    PasteOutcome::ShareMulti(parsed)
-                                }
+                                Err(_) => PasteOutcome::ShareMulti(parsed),
                             }
                         } else {
                             PasteOutcome::ShareMulti(parsed)
@@ -518,7 +566,7 @@ impl SwiftPullApp {
                     Err(e) => PasteOutcome::ShareErr(e),
                 }
             } else {
-                PasteOutcome::Direct(ctrl.smart_resolve_async(raw, HashMap::new()).await)
+                PasteOutcome::Direct(ctrl.smart_resolve_async(single, HashMap::new()).await)
             };
             let _ = tx.send(outcome);
         });
@@ -535,7 +583,7 @@ impl SwiftPullApp {
                     Ok(PasteOutcome::Direct(Err(e)))
                     | Ok(PasteOutcome::ShareSingle(Err(e)))
                     | Ok(PasteOutcome::ShareErr(e)) => {
-                        app.notify_msg(format!("粘贴解析失败: {e}"), true, cx);
+                        app.notify_msg(format!("智能解析失败: {e}"), true, cx);
                     }
                     Ok(PasteOutcome::ShareMulti(parsed)) => {
                         let count = parsed.items.iter().filter(|i| !i.is_dir).count();
@@ -547,7 +595,7 @@ impl SwiftPullApp {
                             cx,
                         );
                     }
-                    Err(_) => app.notify_msg("粘贴解析被中断", true, cx),
+                    Err(_) => app.notify_msg("智能解析被中断", true, cx),
                 }
             });
         })
@@ -688,6 +736,7 @@ impl SwiftPullApp {
         req.mirror_urls = self.mirror_urls.clone();
         req.threads = self.selected_threads;
         req.backend = self.selected_backend;
+        req.manual_backend = self.manual_backend_selected;
         req.origin = self.resolved_origin;
 
         let ck = self.cookie_input.read(cx).value().to_string();
@@ -726,6 +775,7 @@ impl SwiftPullApp {
                 self.resolved_size = None;
                 self.resolved_range = None;
                 self.resolved_origin = SourceOrigin::Manual;
+                self.manual_backend_selected = false;
                 self.switch_page(Page::Downloads, cx);
                 self.notify_msg("已添加下载任务", false, cx);
             }
@@ -872,6 +922,9 @@ impl SwiftPullApp {
         cfg.rpc_secret = self.cfg_rpc_secret_input.read(cx).value().to_string().trim().to_string();
         cfg.rpc_enabled = self.cfg_rpc_enabled;
         cfg.auto_check_updates = self.cfg_auto_update;
+        cfg.smart_routing = self.cfg_smart_routing;
+        cfg.auto_categorize = self.cfg_auto_categorize;
+        cfg.auto_failover = self.cfg_auto_failover;
         cfg.dark_mode = self.dark_mode;
         let mirrors_raw = self.cfg_github_mirrors_input.read(cx).value().to_string();
         cfg.github_mirrors = mirrors_raw
@@ -1333,7 +1386,11 @@ impl SwiftPullApp {
             .iter()
             .filter(|t| match self.task_filter {
                 TaskFilter::All => true,
-                TaskFilter::Active => t.status.is_active(),
+                TaskFilter::Active => matches!(
+                    t.status,
+                    TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::Verifying
+                ),
+                TaskFilter::Queued => t.status == TaskStatus::Queued,
                 TaskFilter::Completed => {
                     matches!(t.status, TaskStatus::Completed | TaskStatus::DispatchedExternal)
                 }
@@ -1471,7 +1528,11 @@ impl SwiftPullApp {
 impl Render for SwiftPullApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_count = self.snapshot.active_count();
+        let running_count = self.snapshot.running_count();
+        let queued_count = self.snapshot.queued_count();
+        let max_conc = self.snapshot.config.max_concurrent_tasks;
         let total_speed = self.snapshot.total_speed_bps();
+        let speed_history = self.snapshot.speed_history.clone();
         let rpc_online = self.snapshot.rpc_online;
         let rpc_addr = self.snapshot.rpc_addr.clone();
         let update_badge_ver = match &self.snapshot.update_state {
@@ -1567,6 +1628,11 @@ impl Render for SwiftPullApp {
                             .child(
                                 theme_glass::glass_well(dark_mode, glass_material)
                                     .gap_1p5()
+                                    .child(theme_glass::render_speed_sparkline(
+                                        &speed_history,
+                                        dark_mode,
+                                        20.0,
+                                    ))
                                     .child(
                                         h_flex()
                                             .justify_between()
@@ -1724,48 +1790,85 @@ impl Render for SwiftPullApp {
                                                     .child(page.subtitle()),
                                             ),
                                     )
-                                    .when_some(toast, |el, t| {
-                                        el.child(
-                                            div()
-                                                .px_3p5()
-                                                .py_1p5()
-                                                .rounded_full()
-                                                .text_xs()
-                                                .flex_shrink_0()
-                                                .max_w(px(420.))
-                                                .truncate()
-                                                .border_1()
-                                                .border_color(if t.is_error {
-                                                    cx.theme().danger.opacity(0.65)
-                                                } else {
-                                                    tokens.border_active
-                                                })
-                                                .bg(if t.is_error {
-                                                    cx.theme().danger.opacity(0.20)
-                                                } else {
-                                                    tokens.accent_start.opacity(0.18)
-                                                })
-                                                .shadow(vec![BoxShadow {
-                                                    color: Hsla::from(rgba(0xffffff3a)),
-                                                    offset: point(px(0.), px(1.)),
-                                                    blur_radius: px(1.),
-                                                    spread_radius: px(0.),
-                                                    inset: true,
-                                                }])
-                                                .with_spring(
-                                                    SharedString::from(format!(
-                                                        "toast-spring-{toast_anim_seq}"
-                                                    )),
-                                                    SpringAnimation::new(SpringConfig::new(
-                                                        280.0, 22.0, 1.0,
+                                    .child(
+                                        h_flex()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                h_flex()
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .gap_3()
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(tokens.border)
+                                                    .bg(tokens.well_bg)
+                                                    .items_center()
+                                                    .child(theme_glass::render_speed_sparkline(
+                                                        &speed_history,
+                                                        dark_mode,
+                                                        18.0,
                                                     ))
-                                                    .to(px(0.0))
-                                                    .from(px(-14.0)),
-                                                    |e, dy| e.mt(dy),
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(tokens.accent_start)
+                                                            .child(format_speed(total_speed)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(format!(
+                                                                "并行 {running_count}/{max_conc} · 排队 {queued_count}"
+                                                            )),
+                                                    ),
+                                            )
+                                            .when_some(toast, |el, t| {
+                                                el.child(
+                                                    div()
+                                                        .px_3p5()
+                                                        .py_1p5()
+                                                        .rounded_full()
+                                                        .text_xs()
+                                                        .flex_shrink_0()
+                                                        .max_w(px(340.))
+                                                        .truncate()
+                                                        .border_1()
+                                                        .border_color(if t.is_error {
+                                                            cx.theme().danger.opacity(0.65)
+                                                        } else {
+                                                            tokens.border_active
+                                                        })
+                                                        .bg(if t.is_error {
+                                                            cx.theme().danger.opacity(0.18)
+                                                        } else {
+                                                            tokens.accent_start.opacity(0.16)
+                                                        })
+                                                        .shadow(vec![BoxShadow {
+                                                            color: Hsla::from(rgba(0xffffff2c)),
+                                                            offset: point(px(0.), px(1.)),
+                                                            blur_radius: px(1.),
+                                                            spread_radius: px(0.),
+                                                            inset: true,
+                                                        }])
+                                                        .with_spring(
+                                                            SharedString::from(format!(
+                                                                "toast-spring-{toast_anim_seq}"
+                                                            )),
+                                                            SpringAnimation::new(SpringConfig::new(
+                                                                280.0, 22.0, 1.0,
+                                                            ))
+                                                            .to(px(0.0))
+                                                            .from(px(-14.0)),
+                                                            |e, dy| e.mt(dy),
+                                                        )
+                                                        .child(t.message),
                                                 )
-                                                .child(t.message),
-                                        )
-                                    }),
+                                            }),
+                                    ),
                             )
                             // Animated Page Content Area
                             .child(

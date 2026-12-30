@@ -147,6 +147,79 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                     )
                 }),
         )
+        // Smart Orchestration & Queue Policy Card
+        .child(
+            theme_glass::glass_card(dark, mat)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("智能调度与队列策略"),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            Switch::new("cfg-smart-routing")
+                                .label("智能引擎自动路由（BT/磁力/FTP → Aria2；网盘 → 64-128T 直连；GitHub → 双路竞速）")
+                                .checked(app.cfg_smart_routing)
+                                .on_change(cx.listener(|this, val, _, cx| {
+                                    this.cfg_smart_routing = *val;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-auto-categorize")
+                                .label("按文件类型自动分类归档（软件安装 / 视频影音 / 音频音乐 / 压缩归档 / 系统镜像 / BT种子）")
+                                .checked(app.cfg_auto_categorize)
+                                .on_change(cx.listener(|this, val, _, cx| {
+                                    this.cfg_auto_categorize = *val;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-auto-failover")
+                                .label("下载失败自动切换备用引擎（故障自愈：Native ↔ Aria2）")
+                                .checked(app.cfg_auto_failover)
+                                .on_change(cx.listener(|this, val, _, cx| {
+                                    this.cfg_auto_failover = *val;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("最大并行下载任务数："),
+                        )
+                        .child(
+                            theme_glass::glass_pill_bar(dark, mat).children(
+                                [1usize, 2, 3, 5, 8].into_iter().map(|c| {
+                                    let active = app.snapshot.config.max_concurrent_tasks == c;
+                                    Button::new(SharedString::from(format!("cfg-conc-{c}")))
+                                        .small()
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.ghost())
+                                        .label(format!("{c} 个"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg_concurrent_input.update(cx, |s, cx| {
+                                                s.set_value(c.to_string(), window, cx);
+                                            });
+                                            let _ = this.controller.set_max_concurrent(c);
+                                            this.snapshot = this.controller.snapshot();
+                                            cx.notify();
+                                        }))
+                                }),
+                            ),
+                        ),
+                ),
+        )
         // Appearance & Liquid Glass Material
         .child(
             theme_glass::glass_card(dark, mat)

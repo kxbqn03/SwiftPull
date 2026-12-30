@@ -32,6 +32,7 @@ pub struct AppSnapshot {
     pub rpc_addr: String,
     pub rpc_error: Option<String>,
     pub update_state: UpdateState,
+    pub speed_history: Vec<u64>,
     pub config: AppConfig,
     pub version: u64,
 }
@@ -48,6 +49,25 @@ impl AppSnapshot {
     pub fn active_count(&self) -> usize {
         self.tasks.iter().filter(|t| t.status.is_active()).count()
     }
+
+    pub fn running_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::Verifying
+                )
+            })
+            .count()
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Queued)
+            .count()
+    }
 }
 
 struct ControllerState {
@@ -60,6 +80,7 @@ struct ControllerState {
     rpc_addr: String,
     rpc_error: Option<String>,
     update_state: UpdateState,
+    speed_history: Vec<u64>,
     version: u64,
 }
 
@@ -75,6 +96,7 @@ pub struct AppController {
     state: Arc<RwLock<ControllerState>>,
     rpc_handle: Arc<RwLock<Option<RpcServerHandle>>>,
     poll_stop_tx: tokio::sync::watch::Sender<bool>,
+    queue_notify: Arc<tokio::sync::Notify>,
 }
 
 impl AppController {
@@ -161,14 +183,27 @@ impl AppController {
             rpc_addr: format!("{}:{}", config.rpc_host, config.rpc_port),
             rpc_error: None,
             update_state: UpdateState::Idle,
+            speed_history: vec![0; 24],
             version: 1,
         }));
 
+        let queue_notify = Arc::new(tokio::sync::Notify::new());
         let state_for_cb = state.clone();
+        let notify_for_cb = queue_notify.clone();
         let on_update = Arc::new(move |task: &DownloadTask| {
-            let mut st = state_for_cb.write();
-            st.tasks.insert(task.id.clone(), task.clone());
-            st.version = st.version.wrapping_add(1);
+            let terminal_or_paused = {
+                let mut st = state_for_cb.write();
+                let prev = st.tasks.get(&task.id).map(|t| t.status);
+                st.tasks.insert(task.id.clone(), task.clone());
+                st.version = st.version.wrapping_add(1);
+                matches!(
+                    task.status,
+                    TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Paused
+                ) && prev != Some(task.status)
+            };
+            if terminal_or_paused {
+                notify_for_cb.notify_one();
+            }
         });
         let engine = NativeEngine::new(storage.clone(), on_update);
         engine.set_speed_limit_kbps(config.speed_limit_kbps);
@@ -182,6 +217,7 @@ impl AppController {
         }
 
         let (poll_stop_tx, poll_stop_rx) = tokio::sync::watch::channel(false);
+        let queue_stop_rx = poll_stop_rx.clone();
         let controller = Self {
             rt,
             storage,
@@ -193,6 +229,7 @@ impl AppController {
             state,
             rpc_handle: Arc::new(RwLock::new(None)),
             poll_stop_tx,
+            queue_notify,
         };
 
         if config.rpc_enabled {
@@ -200,6 +237,7 @@ impl AppController {
         }
         controller.auto_start_installed_sidecars();
         controller.start_external_progress_poller(poll_stop_rx);
+        controller.start_queue_pump_worker(queue_stop_rx);
         controller.refresh_health_async();
         if config.auto_check_updates
             && config.rpc_enabled
@@ -232,6 +270,7 @@ impl AppController {
             rpc_addr: st.rpc_addr.clone(),
             rpc_error: st.rpc_error.clone(),
             update_state: st.update_state.clone(),
+            speed_history: st.speed_history.clone(),
             config: st.config.clone(),
             version: st.version,
         }
@@ -320,8 +359,28 @@ impl AppController {
         if rpc_changed {
             self.restart_rpc_server();
         }
+        self.pump_queue();
         self.refresh_health_async();
         Ok(())
+    }
+
+    pub fn set_max_concurrent(&self, max_concurrent: usize) -> AppResult<()> {
+        let mut cfg = self.config();
+        cfg.max_concurrent_tasks = max_concurrent.clamp(1, 16);
+        self.save_config(cfg)
+    }
+
+    pub fn set_smart_flags(
+        &self,
+        smart_routing: bool,
+        auto_categorize: bool,
+        auto_failover: bool,
+    ) -> AppResult<()> {
+        let mut cfg = self.config();
+        cfg.smart_routing = smart_routing;
+        cfg.auto_categorize = auto_categorize;
+        cfg.auto_failover = auto_failover;
+        self.save_config(cfg)
     }
 
     pub fn restart_rpc_server(&self) {
@@ -377,110 +436,343 @@ impl AppController {
                     core_model::SourceOrigin::FtpSftp
                 };
             }
-            if matches!(req.backend, BackendKind::Native | BackendKind::Idm) {
-                req.backend = BackendKind::Aria2;
-            }
             if core_model::is_magnet_url(&req.url)
                 && req.filename.as_deref().is_none_or(|s| s.trim().is_empty())
             {
                 req.filename = Some(parser::extract_magnet_display_name(&req.url));
             }
         }
-        if req.proxy.is_none() {
-            req.proxy = cfg.proxy_url.clone().or_else(|| {
-                if core_model::is_magnet_url(&req.url)
-                    || core_model::is_torrent_target(&req.url)
-                    || core_model::is_metalink_target(&req.url)
-                    || engine_native::is_domestic_direct_host(&req.url)
-                {
-                    None
-                } else {
-                    engine_native::detect_configured_windows_proxy()
-                }
-            });
-        }
-        if req.save_dir.as_os_str().is_empty() {
-            req.save_dir = cfg.default_save_dir.clone();
-        }
+        let plan = core_model::decide_smart_plan(&req, &cfg);
+        req.backend = plan.backend;
+        req.threads = plan.threads;
+        req.save_dir = plan.save_dir;
+        req.proxy = plan.proxy.or_else(|| {
+            if core_model::is_magnet_url(&req.url)
+                || core_model::is_torrent_target(&req.url)
+                || core_model::is_metalink_target(&req.url)
+                || engine_native::is_domestic_direct_host(&req.url)
+            {
+                None
+            } else {
+                engine_native::detect_configured_windows_proxy()
+            }
+        });
         if req.mirror_urls.is_empty() && parser::is_github_release_url(&req.url) {
             req.mirror_urls = parser::build_github_mirrors(&req.url, &cfg.github_mirrors);
             if req.origin == core_model::SourceOrigin::Manual {
                 req.origin = core_model::SourceOrigin::GitHubParser;
             }
         }
+        let is_bt_or_meta = core_model::is_magnet_url(&req.url)
+            || core_model::is_torrent_target(&req.url)
+            || core_model::is_metalink_target(&req.url);
         let task_id = new_task_id();
-        let mut task = DownloadTask::from_request(task_id.clone(), req.clone());
+        let mut task = DownloadTask::from_request(task_id.clone(), req);
+        task.category = plan.category;
+        task.route_reason = Some(plan.route_reason);
+        if !is_bt_or_meta {
+            task.filename = core_model::unique_filename_in_dir(&task.save_dir, &task.filename);
+        }
+        task.status = TaskStatus::Queued;
         self.storage.upsert_task(&task)?;
         {
             let mut st = self.state.write();
-            st.tasks.insert(task.id.clone(), task.clone());
+            st.tasks.insert(task.id.clone(), task);
             st.version = st.version.wrapping_add(1);
         }
 
+        self.pump_queue();
+        Ok(task_id)
+    }
+
+    pub fn prioritize_task(&self, id: &TaskId) -> AppResult<()> {
+        let updated = {
+            let mut st = self.state.write();
+            let max_pri = st.tasks.values().map(|t| t.priority).max().unwrap_or(0);
+            if let Some(t) = st.tasks.get_mut(id) {
+                t.priority = max_pri.saturating_add(1);
+                if matches!(t.status, TaskStatus::Paused | TaskStatus::Failed) {
+                    t.status = TaskStatus::Queued;
+                    t.error = None;
+                }
+                t.updated_at = Utc::now();
+                let cloned = t.clone();
+                st.version = st.version.wrapping_add(1);
+                Some(cloned)
+            } else {
+                None
+            }
+        };
+        if let Some(t) = updated {
+            let _ = self.storage.upsert_task(&t);
+            self.pump_queue();
+        }
+        Ok(())
+    }
+
+    pub fn force_start_task(&self, id: &TaskId) -> AppResult<()> {
+        let cfg = self.config();
+        let to_launch = {
+            let mut st = self.state.write();
+            if let Some(t) = st.tasks.get_mut(id) {
+                if matches!(t.status, TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Failed) {
+                    t.status = TaskStatus::Probing;
+                    t.error = None;
+                    t.updated_at = Utc::now();
+                    let cloned = t.clone();
+                    st.version = st.version.wrapping_add(1);
+                    Some(cloned)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(t) = to_launch {
+            let _ = self.storage.upsert_task(&t);
+            self.launch_task_now(t, cfg);
+        }
+        Ok(())
+    }
+
+    fn start_queue_pump_worker(&self, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
+        let ctrl = self.clone();
+        self.rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = ctrl.queue_notify.notified() => {
+                        ctrl.handle_native_failures_for_failover();
+                        ctrl.pump_queue();
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_native_failures_for_failover(&self) {
+        let failed_ids: Vec<(TaskId, String)> = {
+            let st = self.state.read();
+            if !st.config.auto_failover {
+                return;
+            }
+            st.tasks
+                .values()
+                .filter(|t| {
+                    t.backend == BackendKind::Native
+                        && t.status == TaskStatus::Failed
+                        && t.auto_failover_count == 0
+                })
+                .map(|t| (t.id.clone(), t.error.clone().unwrap_or_default()))
+                .collect()
+        };
+        for (id, err) in failed_ids {
+            let _ = self.try_auto_failover(&id, &err);
+        }
+    }
+
+    pub fn pump_queue(&self) {
+        let (cfg, to_launch): (AppConfig, Vec<DownloadTask>) = {
+            let mut st = self.state.write();
+            let cfg = st.config.clone();
+            let max_conc = cfg.max_concurrent_tasks.max(1);
+            let mut running = st
+                .tasks
+                .values()
+                .filter(|t| {
+                    matches!(
+                        t.status,
+                        TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::Verifying
+                    )
+                })
+                .count();
+            let mut launched = Vec::new();
+            while running < max_conc {
+                let next_id = st
+                    .tasks
+                    .values()
+                    .filter(|t| t.status == TaskStatus::Queued)
+                    .max_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.created_at.cmp(&a.created_at)))
+                    .map(|t| t.id.clone());
+                let Some(id) = next_id else {
+                    break;
+                };
+                if let Some(t) = st.tasks.get_mut(&id) {
+                    t.status = TaskStatus::Probing;
+                    t.updated_at = Utc::now();
+                    launched.push(t.clone());
+                    running += 1;
+                }
+            }
+            if !launched.is_empty() {
+                st.version = st.version.wrapping_add(1);
+            }
+            (cfg, launched)
+        };
+        for t in to_launch {
+            let _ = self.storage.upsert_task(&t);
+            self.launch_task_now(t, cfg.clone());
+        }
+    }
+
+    fn try_auto_failover(&self, task_id: &TaskId, err_msg: &str) -> bool {
+        let next = {
+            let mut st = self.state.write();
+            if !st.config.auto_failover {
+                return false;
+            }
+            let Some(t) = st.tasks.get_mut(task_id) else {
+                return false;
+            };
+            if t.auto_failover_count > 0 {
+                return false;
+            }
+            let is_bt_or_ftp = core_model::requires_aria2_compatible_backend(&t.url);
+            let target_backend = match t.backend {
+                BackendKind::Native if !is_bt_or_ftp => BackendKind::Aria2,
+                BackendKind::Gopeed if is_bt_or_ftp => BackendKind::Aria2,
+                BackendKind::Aria2 | BackendKind::Motrix | BackendKind::Gopeed if !is_bt_or_ftp => {
+                    BackendKind::Native
+                }
+                _ => return false,
+            };
+            let prev_label = t.backend.short_label();
+            t.backend = target_backend;
+            t.auto_failover_count = t.auto_failover_count.saturating_add(1);
+            t.external_gid = None;
+            t.status = TaskStatus::Queued;
+            t.route_reason = Some(format!(
+                "故障自愈 · {prev_label} → {}",
+                target_backend.short_label()
+            ));
+            t.error = Some(format!(
+                "已自动切换至 {} 重试（原错误: {}）",
+                target_backend.label(),
+                err_msg.chars().take(60).collect::<String>()
+            ));
+            t.updated_at = Utc::now();
+            let cloned = t.clone();
+            st.version = st.version.wrapping_add(1);
+            cloned
+        };
+        let _ = self.storage.upsert_task(&next);
+        true
+    }
+
+    fn launch_task_now(&self, mut task: DownloadTask, cfg: AppConfig) {
         if task.backend == BackendKind::Native {
             let engine = self.engine.clone();
             let _guard = self.rt.enter();
-            engine.start_or_resume(task)?;
-        } else {
-            let state = self.state.clone();
-            let storage = self.storage.clone();
-            let sidecars = self.sidecars.clone();
-            self.rt.spawn(async move {
-                if let Some(kind) = ManagedEngineKind::from_backend(req.backend) {
-                    let port = engine_adapters::sidecar::endpoint_port(kind, &cfg);
-                    if !engine_adapters::sidecar::is_local_port_open(port) {
-                        if let Err(e) = sidecars.install_and_start(kind, &cfg).await {
+            if let Err(e) = engine.start_or_resume(task.clone()) {
+                task.status = TaskStatus::Failed;
+                task.error = Some(e.to_string());
+                task.updated_at = Utc::now();
+                let _ = self.storage.upsert_task(&task);
+                {
+                    let mut st = self.state.write();
+                    st.tasks.insert(task.id.clone(), task);
+                    st.version = st.version.wrapping_add(1);
+                }
+                self.queue_notify.notify_one();
+            }
+            return;
+        }
+        let req = task.to_request();
+        let state = self.state.clone();
+        let storage = self.storage.clone();
+        let sidecars = self.sidecars.clone();
+        let ctrl_for_failover = self.clone();
+        self.rt.spawn(async move {
+            if let Some(kind) = ManagedEngineKind::from_backend(req.backend) {
+                let port = engine_adapters::sidecar::endpoint_port(kind, &cfg);
+                if !engine_adapters::sidecar::is_local_port_open(port) {
+                    if let Err(e) = sidecars.install_and_start(kind, &cfg).await {
+                        let err_str = format!("内置 {} 启动失败: {e}", kind.label());
+                        if !ctrl_for_failover.try_auto_failover(&task.id, &err_str) {
                             task.status = TaskStatus::Failed;
-                            task.error = Some(format!("内置 {} 启动失败: {e}", kind.label()));
+                            task.error = Some(err_str);
                             task.updated_at = Utc::now();
                             let _ = storage.upsert_task(&task);
                             let mut st = state.write();
                             st.tasks.insert(task.id.clone(), task);
                             st.version = st.version.wrapping_add(1);
-                            return;
                         }
+                        ctrl_for_failover.queue_notify.notify_one();
+                        return;
                     }
                 }
-                match dispatch_external(&cfg, &req).await {
-                    Ok(res) => {
-                        task.status = if matches!(
-                            task.backend,
-                            BackendKind::Aria2 | BackendKind::Motrix | BackendKind::Gopeed
-                        ) {
-                            TaskStatus::Downloading
-                        } else {
-                            TaskStatus::DispatchedExternal
-                        };
-                        task.external_gid = Some(res.external_gid);
-                        task.error = Some(res.message);
+            }
+            match dispatch_external(&cfg, &req).await {
+                Ok(res) => {
+                    task.status = if matches!(
+                        task.backend,
+                        BackendKind::Aria2 | BackendKind::Motrix | BackendKind::Gopeed
+                    ) {
+                        TaskStatus::Downloading
+                    } else {
+                        TaskStatus::DispatchedExternal
+                    };
+                    task.external_gid = Some(res.external_gid);
+                    task.error = Some(res.message);
+                    task.updated_at = Utc::now();
+                    let _ = storage.upsert_task(&task);
+                    let mut st = state.write();
+                    st.tasks.insert(task.id.clone(), task);
+                    st.version = st.version.wrapping_add(1);
+                    if st
+                        .tasks
+                        .values()
+                        .any(|t| t.status == TaskStatus::Queued)
+                    {
+                        drop(st);
+                        ctrl_for_failover.queue_notify.notify_one();
                     }
-                    Err(e) => {
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    if !ctrl_for_failover.try_auto_failover(&task.id, &err_str) {
                         task.status = TaskStatus::Failed;
-                        task.error = Some(e.to_string());
+                        task.error = Some(err_str);
+                        task.updated_at = Utc::now();
+                        let _ = storage.upsert_task(&task);
+                        let mut st = state.write();
+                        st.tasks.insert(task.id.clone(), task);
+                        st.version = st.version.wrapping_add(1);
                     }
+                    ctrl_for_failover.queue_notify.notify_one();
                 }
-                task.updated_at = Utc::now();
-                let _ = storage.upsert_task(&task);
-                let mut st = state.write();
-                st.tasks.insert(task.id.clone(), task);
-                st.version = st.version.wrapping_add(1);
-            });
-        }
-
-        Ok(task_id)
+            }
+        });
     }
 
     pub fn pause_task(&self, id: &TaskId) -> AppResult<()> {
         let task_opt = self.state.read().tasks.get(id).cloned();
-        let Some(task) = task_opt else {
+        let Some(mut task) = task_opt else {
             return Ok(());
         };
-        if task.backend == BackendKind::Native {
-            return self.engine.pause(id);
+        if task.status == TaskStatus::Queued {
+            task.status = TaskStatus::Paused;
+            task.updated_at = Utc::now();
+            let _ = self.storage.upsert_task(&task);
+            let mut st = self.state.write();
+            st.tasks.insert(task.id.clone(), task);
+            st.version = st.version.wrapping_add(1);
+            return Ok(());
         }
-        if let Some(gid) = task.external_gid {
+        if task.backend == BackendKind::Native {
+            let res = self.engine.pause(id);
+            self.queue_notify.notify_one();
+            return res;
+        }
+        if let Some(gid) = task.external_gid.clone() {
             let cfg = self.config();
             let backend = task.backend;
+            let notify = self.queue_notify.clone();
             self.rt.spawn(async move {
                 match backend {
                     BackendKind::Aria2 => {
@@ -494,8 +786,20 @@ impl AppController {
                     }
                     _ => {}
                 }
+                notify.notify_one();
             });
         }
+        task.status = TaskStatus::Paused;
+        task.speed_bps = 0;
+        task.active_threads = 0;
+        task.updated_at = Utc::now();
+        let _ = self.storage.upsert_task(&task);
+        {
+            let mut st = self.state.write();
+            st.tasks.insert(task.id.clone(), task);
+            st.version = st.version.wrapping_add(1);
+        }
+        self.pump_queue();
         Ok(())
     }
 
@@ -522,8 +826,15 @@ impl AppController {
             task.threads = cfg.default_threads.clamp(1, core_model::MAX_THREADS);
             task.status = TaskStatus::Queued;
             task.error = None;
-            let _guard = self.rt.enter();
-            return self.engine.start_or_resume(task);
+            task.updated_at = Utc::now();
+            let _ = self.storage.upsert_task(&task);
+            {
+                let mut st = self.state.write();
+                st.tasks.insert(task.id.clone(), task);
+                st.version = st.version.wrapping_add(1);
+            }
+            self.pump_queue();
+            return Ok(());
         }
         let req = task.to_request();
         let state = self.state.clone();
@@ -621,8 +932,11 @@ impl AppController {
             }
         }
         let _ = self.storage.delete_task(id);
-        let mut st = self.state.write();
-        st.version = st.version.wrapping_add(1);
+        {
+            let mut st = self.state.write();
+            st.version = st.version.wrapping_add(1);
+        }
+        self.pump_queue();
         Ok(())
     }
 
@@ -994,6 +1308,7 @@ impl AppController {
     fn start_external_progress_poller(&self, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
         let state = self.state.clone();
         let storage = self.storage.clone();
+        let queue_notify = self.queue_notify.clone();
         self.rt.spawn(async move {
             loop {
                 tokio::select! {
@@ -1003,6 +1318,26 @@ impl AppController {
                         }
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+
+                // Sample rolling 24-point throughput history every second for the UI Sparkline
+                {
+                    let mut st = state.write();
+                    let cur_speed: u64 = st
+                        .tasks
+                        .values()
+                        .filter(|t| t.status == TaskStatus::Downloading)
+                        .map(|t| t.speed_bps)
+                        .sum();
+                    let prev_speed = st.speed_history.last().copied().unwrap_or(0);
+                    st.speed_history.push(cur_speed);
+                    if st.speed_history.len() > 24 {
+                        let excess = st.speed_history.len() - 24;
+                        st.speed_history.drain(0..excess);
+                    }
+                    if cur_speed != prev_speed || cur_speed > 0 {
+                        st.version = st.version.wrapping_add(1);
+                    }
                 }
 
                 let (cfg, targets): (AppConfig, Vec<(TaskId, BackendKind, String)>) = {
@@ -1055,11 +1390,13 @@ impl AppController {
 
                 let mut persist_list = Vec::new();
                 let mut changed = false;
+                let mut wake_queue = false;
                 {
                     let mut st = state.write();
                     let now = Utc::now();
                     for (task_id, prog) in updates {
                         if let Some(t) = st.tasks.get_mut(&task_id) {
+                            let prev_status = t.status;
                             if let Some(bt_name) = prog.bittorrent_name.as_deref() {
                                 let cur_lower = t.filename.to_ascii_lowercase();
                                 let is_placeholder = cur_lower.starts_with("magnet")
@@ -1082,6 +1419,13 @@ impl AppController {
                                 continue;
                             }
                             t.status = prog.status;
+                            if matches!(
+                                t.status,
+                                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Paused
+                            ) && prev_status != t.status
+                            {
+                                wake_queue = true;
+                            }
                             if prog.total_bytes.is_some() {
                                 t.total_bytes = prog.total_bytes;
                             }
@@ -1120,6 +1464,9 @@ impl AppController {
                 }
                 for t in persist_list {
                     let _ = storage.upsert_task(&t);
+                }
+                if wake_queue {
+                    queue_notify.notify_one();
                 }
             }
         });
@@ -1331,6 +1678,117 @@ mod tests {
             db_task.mirror_urls,
             vec![format!("https://mirror.example/{gh_url}")]
         );
+
+        ctrl.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn queue_enforces_max_concurrent_and_respects_priority() {
+        let dir = std::env::temp_dir().join(format!("swp_queue_{}", new_task_id()));
+        let cfg_store = ConfigStore::new(dir.join("config.toml"));
+        let secrets = SecretStore::new(
+            format!("SwiftPullTestQ-{}", new_task_id()),
+            dir.join("secrets.bin"),
+        );
+        let storage = Storage::open_in_memory().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.rpc_enabled = false;
+        cfg.auto_check_updates = false;
+        cfg.max_concurrent_tasks = 1;
+        cfg.default_save_dir = dir.clone();
+
+        let ctrl = AppController::new_with_deps(storage, cfg_store, secrets, cfg).unwrap();
+
+        let t1 = DownloadTask::from_request(
+            "q-active".into(),
+            DownloadRequest::new("https://example.com/1.bin", dir.clone()),
+        );
+        let mut t1_run = t1;
+        t1_run.status = TaskStatus::Downloading;
+
+        let mut t2 = DownloadTask::from_request(
+            "q-low".into(),
+            DownloadRequest::new("https://example.com/2.bin", dir.clone()),
+        );
+        t2.status = TaskStatus::Queued;
+        t2.priority = 0;
+
+        let mut t3 = DownloadTask::from_request(
+            "q-high".into(),
+            DownloadRequest::new("https://example.com/3.bin", dir.clone()),
+        );
+        t3.status = TaskStatus::Queued;
+        t3.priority = 5;
+
+        {
+            let mut st = ctrl.state.write();
+            st.tasks.insert(t1_run.id.clone(), t1_run);
+            st.tasks.insert(t2.id.clone(), t2);
+            st.tasks.insert(t3.id.clone(), t3);
+        }
+
+        // At max_concurrent=1 with t1 Downloading, neither queued task launches
+        ctrl.pump_queue();
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.running_count(), 1);
+        assert_eq!(snap.queued_count(), 2);
+
+        // Increase concurrency to 2 -> highest priority (q-high) is promoted to Probing first
+        ctrl.set_max_concurrent(2).unwrap();
+        let snap2 = ctrl.snapshot();
+        let high = snap2.tasks.iter().find(|t| t.id == "q-high").unwrap();
+        let low = snap2.tasks.iter().find(|t| t.id == "q-low").unwrap();
+        assert_eq!(high.status, TaskStatus::Probing);
+        assert_eq!(low.status, TaskStatus::Queued);
+
+        ctrl.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_failover_switches_engine_on_failure() {
+        let dir = std::env::temp_dir().join(format!("swp_fo_{}", new_task_id()));
+        let cfg_store = ConfigStore::new(dir.join("config.toml"));
+        let secrets = SecretStore::new(
+            format!("SwiftPullTestFO-{}", new_task_id()),
+            dir.join("secrets.bin"),
+        );
+        let storage = Storage::open_in_memory().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.rpc_enabled = false;
+        cfg.auto_check_updates = false;
+        cfg.auto_failover = true;
+
+        let ctrl = AppController::new_with_deps(storage, cfg_store, secrets, cfg).unwrap();
+
+        let mut task = DownloadTask::from_request(
+            "fo-1".into(),
+            DownloadRequest::new("https://example.com/file.zip", dir.clone()),
+        );
+        task.backend = BackendKind::Native;
+        task.status = TaskStatus::Failed;
+        task.error = Some("HTTP 403".into());
+        {
+            let mut st = ctrl.state.write();
+            st.tasks.insert(task.id.clone(), task);
+        }
+
+        let switched = ctrl.try_auto_failover(&"fo-1".to_string(), "HTTP 403");
+        assert!(switched);
+        let after = ctrl
+            .snapshot()
+            .tasks
+            .into_iter()
+            .find(|t| t.id == "fo-1")
+            .unwrap();
+        assert_eq!(after.backend, BackendKind::Aria2);
+        assert_eq!(after.status, TaskStatus::Queued);
+        assert_eq!(after.auto_failover_count, 1);
+        assert!(after.route_reason.unwrap_or_default().contains("故障自愈"));
+
+        // Second failover is blocked (prevents infinite loops)
+        assert!(!ctrl.try_auto_failover(&"fo-1".to_string(), "failed again"));
 
         ctrl.shutdown();
         let _ = fs::remove_dir_all(dir);

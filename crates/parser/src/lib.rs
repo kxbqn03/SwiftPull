@@ -140,6 +140,67 @@ fn tokenize_shell_command(cmd: &str) -> Vec<String> {
     out
 }
 
+pub fn split_batch_inputs(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("curl ") || lower.starts_with("aria2c ") {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut items = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let ll = l.to_ascii_lowercase();
+        let is_direct_proto = ll.starts_with("http://")
+            || ll.starts_with("https://")
+            || ll.starts_with("magnet:")
+            || ll.starts_with("ftp://")
+            || ll.starts_with("sftp://")
+            || ll.starts_with("thunder://")
+            || ll.starts_with("file:///");
+        let is_local_bt = (is_torrent_target(l) || is_metalink_target(l))
+            && ((l.len() >= 3
+                && l.as_bytes()[0].is_ascii_alphabetic()
+                && l.as_bytes()[1] == b':'
+                && matches!(l.as_bytes()[2], b'\\' | b'/'))
+                || l.starts_with('/'));
+        if is_direct_proto || is_local_bt {
+            items.push(l.to_string());
+        } else {
+            // Pull embedded URLs from mixed lines (e.g. copied text lists)
+            for tok in l.split_whitespace() {
+                let t = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '<' | '>' | '(' | ')'));
+                let tl = t.to_ascii_lowercase();
+                if tl.starts_with("http://")
+                    || tl.starts_with("https://")
+                    || tl.starts_with("magnet:")
+                    || tl.starts_with("ftp://")
+                    || tl.starts_with("sftp://")
+                    || tl.starts_with("thunder://")
+                {
+                    items.push(t.to_string());
+                }
+            }
+        }
+    }
+
+    // Preserve single netdisk share blurbs intact so passcode extraction works!
+    if share::is_netdisk_share_url(trimmed) && items.len() <= 1 {
+        return vec![trimmed.to_string()];
+    }
+    if items.is_empty() {
+        vec![trimmed.to_string()]
+    } else {
+        items
+    }
+}
+
 pub fn decode_thunder_url(input: &str) -> Option<String> {
     let trimmed = input.trim();
     let rest = trimmed
@@ -927,5 +988,21 @@ mod tests {
         let th = smart_resolve(&thunder, &HashMap::new(), None, &[]).await.unwrap();
         assert_eq!(th.url, inner);
         assert_eq!(th.origin, SourceOrigin::FtpSftp);
+    }
+
+    #[test]
+    fn splits_batch_links_while_preserving_share_blurbs_and_curl() {
+        let batch = "https://example.com/a.zip\nmagnet:?xt=urn:btih:d05fede5d825a395be3d4fa5ad27d4e5d9dd2a8d\n  \nftp://ftp.example.com/b.iso";
+        let split = split_batch_inputs(batch);
+        assert_eq!(split.len(), 3);
+        assert!(split[1].starts_with("magnet:"));
+
+        let curl = "curl -H \"Cookie: a=1\"\n https://example.com/x.zip";
+        assert_eq!(split_batch_inputs(curl).len(), 1);
+
+        let share_blurb = "我用夸克网盘分享了文件\n链接：https://pan.quark.cn/s/abcdef123456\n提取码：Ab12";
+        let preserved = split_batch_inputs(share_blurb);
+        assert_eq!(preserved.len(), 1);
+        assert!(preserved[0].contains("提取码"));
     }
 }

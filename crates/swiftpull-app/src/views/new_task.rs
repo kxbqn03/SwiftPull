@@ -164,6 +164,7 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                                 .label(b.label())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.selected_backend = b;
+                                                    this.manual_backend_selected = true;
                                                     cx.notify();
                                                 }))
                                         })),

@@ -237,6 +237,239 @@ impl HashSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCategory {
+    Software,
+    Video,
+    Audio,
+    Archive,
+    Document,
+    Image,
+    DiskImage,
+    Torrent,
+    #[default]
+    Other,
+}
+
+impl TaskCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskCategory::Software => "软件",
+            TaskCategory::Video => "视频",
+            TaskCategory::Audio => "音频",
+            TaskCategory::Archive => "压缩包",
+            TaskCategory::Document => "文档",
+            TaskCategory::Image => "图片",
+            TaskCategory::DiskImage => "镜像",
+            TaskCategory::Torrent => "BT",
+            TaskCategory::Other => "其他",
+        }
+    }
+
+    pub fn subfolder_name(self) -> &'static str {
+        match self {
+            TaskCategory::Software => "软件安装",
+            TaskCategory::Video => "视频影音",
+            TaskCategory::Audio => "音频音乐",
+            TaskCategory::Archive => "压缩归档",
+            TaskCategory::Document => "文档资料",
+            TaskCategory::Image => "图片素材",
+            TaskCategory::DiskImage => "系统镜像",
+            TaskCategory::Torrent => "BT种子",
+            TaskCategory::Other => "其他下载",
+        }
+    }
+}
+
+pub fn detect_category(url: &str, filename: &str) -> TaskCategory {
+    if is_magnet_url(url) || is_torrent_target(url) || is_torrent_target(filename) {
+        return TaskCategory::Torrent;
+    }
+    let candidate = if !filename.trim().is_empty() {
+        filename
+    } else {
+        url
+    };
+    let clean = candidate
+        .split('#')
+        .next()
+        .unwrap_or(candidate)
+        .split('?')
+        .next()
+        .unwrap_or(candidate);
+    let ext = clean
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "exe" | "msi" | "msix" | "appx" | "dmg" | "pkg" | "deb" | "rpm" | "apk" | "appimage" => {
+            TaskCategory::Software
+        }
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "ts" => {
+            TaskCategory::Video
+        }
+        "mp3" | "flac" | "wav" | "aac" | "m4a" | "ogg" | "opus" | "wma" => TaskCategory::Audio,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" | "cab" => TaskCategory::Archive,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "epub" | "csv" => {
+            TaskCategory::Document
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "tiff" | "psd" | "ico" => {
+            TaskCategory::Image
+        }
+        "iso" | "img" | "vhd" | "vhdx" | "vmdk" | "ova" | "wim" => TaskCategory::DiskImage,
+        "torrent" | "metalink" | "meta4" => TaskCategory::Torrent,
+        _ => TaskCategory::Other,
+    }
+}
+
+pub fn unique_filename_in_dir(save_dir: &std::path::Path, filename: &str) -> String {
+    let sanitized = sanitize_filename(filename);
+    let base_name = if sanitized.is_empty() {
+        filename.trim().to_string()
+    } else {
+        sanitized
+    };
+    if !save_dir.join(&base_name).exists() {
+        return base_name;
+    }
+    let (stem, ext) = match base_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 10 => {
+            (s.to_string(), format!(".{e}"))
+        }
+        _ => (base_name.clone(), String::new()),
+    };
+    for i in 1..1000u32 {
+        let candidate = format!("{stem} ({i}){ext}");
+        if !save_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{stem}_{}{ext}", &new_task_id()[..6])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartPlan {
+    pub backend: BackendKind,
+    pub threads: u8,
+    pub category: TaskCategory,
+    pub save_dir: PathBuf,
+    pub proxy: Option<String>,
+    pub route_reason: String,
+}
+
+fn is_netdisk_host_or_origin(req: &DownloadRequest) -> bool {
+    if matches!(req.origin, SourceOrigin::QuarkParser | SourceOrigin::BaiduParser) {
+        return true;
+    }
+    let lower = req.url.to_ascii_lowercase();
+    [
+        "quark.cn",
+        "baidupcs.com",
+        "pan.baidu.com",
+        "123pan.com",
+        "123pan.cn",
+        "123684.com",
+        "123865.com",
+        "lanzou",
+        "ctfile",
+        "cloud.189.cn",
+    ]
+    .iter()
+    .any(|h| lower.contains(h))
+}
+
+fn is_github_release_like(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("github.com/") && lower.contains("/releases/download/")
+}
+
+pub fn decide_smart_plan(req: &DownloadRequest, cfg: &AppConfig) -> SmartPlan {
+    let guessed_name = req
+        .filename
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| infer_filename_from_url(&req.url));
+    let category = detect_category(&req.url, &guessed_name);
+
+    let base_dir = if req.save_dir.as_os_str().is_empty() {
+        cfg.default_save_dir.clone()
+    } else {
+        req.save_dir.clone()
+    };
+    let save_dir = if cfg.auto_categorize
+        && (req.save_dir.as_os_str().is_empty() || base_dir == cfg.default_save_dir)
+    {
+        base_dir.join(category.subfolder_name())
+    } else {
+        base_dir
+    };
+
+    let (backend, threads, proxy, route_reason) = if requires_aria2_compatible_backend(&req.url) {
+        let chosen = if req.backend == BackendKind::Motrix {
+            BackendKind::Motrix
+        } else {
+            BackendKind::Aria2
+        };
+        let is_bt = is_magnet_url(&req.url) || is_torrent_target(&req.url);
+        let is_meta = is_metalink_target(&req.url);
+        let prx = if is_bt || is_meta {
+            None
+        } else {
+            req.proxy.clone().or_else(|| cfg.proxy_url.clone())
+        };
+        let reason = if is_bt {
+            format!("智能路由 · BT/磁力 → {} DHT", chosen.short_label())
+        } else if is_meta {
+            format!("智能路由 · Metalink → {}", chosen.short_label())
+        } else {
+            format!("智能路由 · FTP/SFTP → {}", chosen.short_label())
+        };
+        (chosen, 16u8, prx, reason)
+    } else if req.manual_backend || !cfg.smart_routing {
+        (
+            req.backend,
+            req.threads.clamp(1, MAX_THREADS),
+            req.proxy.clone().or_else(|| cfg.proxy_url.clone()),
+            format!("手动指定 · {}", req.backend.short_label()),
+        )
+    } else if is_netdisk_host_or_origin(req) {
+        let t = cfg.default_threads.max(64).min(MAX_THREADS);
+        (
+            BackendKind::Native,
+            t,
+            None,
+            format!("智能路由 · 网盘直连 {t}T + AIMD"),
+        )
+    } else if is_github_release_like(&req.url) {
+        let t = cfg.default_threads.clamp(16, 32);
+        (
+            BackendKind::Native,
+            t,
+            req.proxy.clone().or_else(|| cfg.proxy_url.clone()),
+            format!("智能路由 · GitHub 双路竞速 {t}T"),
+        )
+    } else {
+        let t = cfg.default_threads.clamp(8, MAX_THREADS);
+        (
+            BackendKind::Native,
+            t,
+            req.proxy.clone().or_else(|| cfg.proxy_url.clone()),
+            format!("智能路由 · HTTP {t}T 动态分片"),
+        )
+    };
+
+    SmartPlan {
+        backend,
+        threads,
+        category,
+        save_dir,
+        proxy,
+        route_reason,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub url: String,
@@ -250,6 +483,8 @@ pub struct DownloadRequest {
     pub threads: u8,
     #[serde(default)]
     pub backend: BackendKind,
+    #[serde(default)]
+    pub manual_backend: bool,
     pub proxy: Option<String>,
     pub expected_hash: Option<HashSpec>,
     #[serde(default)]
@@ -270,6 +505,7 @@ impl DownloadRequest {
             headers: HashMap::new(),
             threads: default_threads(),
             backend: BackendKind::Native,
+            manual_backend: false,
             proxy: None,
             expected_hash: None,
             origin: SourceOrigin::Manual,
@@ -330,6 +566,14 @@ pub struct DownloadTask {
     pub threads: u8,
     pub backend: BackendKind,
     pub origin: SourceOrigin,
+    #[serde(default)]
+    pub category: TaskCategory,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub route_reason: Option<String>,
+    #[serde(default)]
+    pub auto_failover_count: u8,
     pub proxy: Option<String>,
     pub expected_hash: Option<HashSpec>,
     pub status: TaskStatus,
@@ -357,6 +601,7 @@ impl DownloadTask {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| infer_filename_from_url(&req.url));
+        let category = detect_category(&req.url, &filename);
         Self {
             id,
             url: req.url,
@@ -367,6 +612,10 @@ impl DownloadTask {
             threads: req.threads.clamp(1, MAX_THREADS),
             backend: req.backend,
             origin: req.origin,
+            category,
+            priority: 0,
+            route_reason: None,
+            auto_failover_count: 0,
             proxy: req.proxy,
             expected_hash: req.expected_hash,
             status: TaskStatus::Queued,
@@ -411,6 +660,7 @@ impl DownloadTask {
             headers: self.headers.clone(),
             threads: self.threads,
             backend: self.backend,
+            manual_backend: true,
             proxy: self.proxy.clone(),
             expected_hash: self.expected_hash.clone(),
             origin: self.origin,
@@ -559,6 +809,12 @@ pub struct AppConfig {
     pub glass_material: GlassMaterial,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub smart_routing: bool,
+    #[serde(default = "default_true")]
+    pub auto_categorize: bool,
+    #[serde(default = "default_true")]
+    pub auto_failover: bool,
     #[serde(default = "default_github_mirrors")]
     pub github_mirrors: Vec<String>,
     pub aria2: RpcEndpointConfig,
@@ -590,6 +846,9 @@ impl Default for AppConfig {
             dark_mode: true,
             glass_material: GlassMaterial::LiquidGlass,
             auto_check_updates: true,
+            smart_routing: true,
+            auto_categorize: true,
+            auto_failover: true,
             github_mirrors: default_github_mirrors(),
             aria2: RpcEndpointConfig {
                 url: "http://127.0.0.1:6800/jsonrpc".to_string(),
@@ -888,5 +1147,60 @@ mod tests {
             Some("0102030405060708090a0b0c0d0e0f1011121314")
         );
         assert_eq!(extract_magnet_info_hash("https://example.com/a.zip"), None);
+    }
+
+    #[test]
+    fn detects_task_categories_and_smart_routes() {
+        let mut cfg = AppConfig::default();
+        cfg.default_save_dir = PathBuf::from("D:\\DL");
+        cfg.default_threads = 32;
+
+        // Magnet -> Aria2 + BT种子
+        let r_mag = DownloadRequest::new("magnet:?xt=urn:btih:d05fede5d825a395be3d4fa5ad27d4e5d9dd2a8d", PathBuf::from("D:\\DL"));
+        let p_mag = decide_smart_plan(&r_mag, &cfg);
+        assert_eq!(p_mag.backend, BackendKind::Aria2);
+        assert_eq!(p_mag.category, TaskCategory::Torrent);
+        assert_eq!(p_mag.save_dir, PathBuf::from("D:\\DL\\BT种子"));
+        assert_eq!(p_mag.proxy, None);
+
+        // Quark netdisk -> Native >= 64T + direct (proxy=None)
+        let mut r_qk = DownloadRequest::new("https://dl-pc-zb.pds.quark.cn/file/demo.mp4", PathBuf::from("D:\\DL"));
+        r_qk.origin = SourceOrigin::QuarkParser;
+        r_qk.proxy = Some("http://127.0.0.1:7890".into());
+        let p_qk = decide_smart_plan(&r_qk, &cfg);
+        assert_eq!(p_qk.backend, BackendKind::Native);
+        assert_eq!(p_qk.threads, 64);
+        assert_eq!(p_qk.proxy, None);
+        assert_eq!(p_qk.category, TaskCategory::Video);
+        assert_eq!(p_qk.save_dir, PathBuf::from("D:\\DL\\视频影音"));
+
+        // GitHub Release -> Native 16..32T + 软件安装
+        let r_gh = DownloadRequest::new("https://github.com/stablyai/orca/releases/download/v1.0/setup.exe", PathBuf::from("D:\\DL"));
+        let p_gh = decide_smart_plan(&r_gh, &cfg);
+        assert_eq!(p_gh.backend, BackendKind::Native);
+        assert_eq!(p_gh.threads, 32);
+        assert_eq!(p_gh.category, TaskCategory::Software);
+        assert_eq!(p_gh.save_dir, PathBuf::from("D:\\DL\\软件安装"));
+
+        // Manual override honored for HTTP
+        let mut r_man = DownloadRequest::new("https://example.com/archive.zip", PathBuf::from("D:\\Custom"));
+        r_man.backend = BackendKind::Gopeed;
+        r_man.manual_backend = true;
+        let p_man = decide_smart_plan(&r_man, &cfg);
+        assert_eq!(p_man.backend, BackendKind::Gopeed);
+        assert_eq!(p_man.save_dir, PathBuf::from("D:\\Custom"));
+        assert_eq!(p_man.category, TaskCategory::Archive);
+    }
+
+    #[test]
+    fn generates_collision_safe_unique_filename() {
+        let dir = std::env::temp_dir().join(format!("swp_uniq_{}", new_task_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_filename_in_dir(&dir, "setup.exe"), "setup.exe");
+        std::fs::write(dir.join("setup.exe"), b"1").unwrap();
+        assert_eq!(unique_filename_in_dir(&dir, "setup.exe"), "setup (1).exe");
+        std::fs::write(dir.join("setup (1).exe"), b"2").unwrap();
+        assert_eq!(unique_filename_in_dir(&dir, "setup.exe"), "setup (2).exe");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
