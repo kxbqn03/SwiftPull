@@ -2982,6 +2982,11 @@ impl RpcHost for AppController {
         self.remove_task(id, del_files).map_err(|e| e.to_string())
     }
 
+    fn remove_task_with_files(&self, id: &TaskId, delete_files: Option<bool>) -> Result<(), String> {
+        let del_files = delete_files.unwrap_or_else(|| self.config().delete_files_on_remove);
+        self.remove_task(id, del_files).map_err(|e| e.to_string())
+    }
+
     fn record_push_log(&self, entry: IncomingPushLog) {
         let _ = self.storage.append_push_log(&entry);
         let mut st = self.state.write();

@@ -116,9 +116,9 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                 ))
                 .child(endpoint_row(
                     "cp-mcp",
-                    "MCP Server（AI Agent 自然语言控下载）",
+                    "MCP Server（AI Agent 公用下载接口 · Streamable HTTP 2025-03-26）",
                     mcp_url.clone(),
-                    "POST /mcp — 兼容 Antigravity / Claude / Cursor，支持 add_download / list_tasks / pause / stats".to_string(),
+                    "POST /mcp — 全局兼容 Antigravity / Claude Code / Codex / Cursor，提供 9 个下载与等待工具（直链/GitHub/HF/BT/视频/网盘）".to_string(),
                     dark,
                     mat,
                     cx,
