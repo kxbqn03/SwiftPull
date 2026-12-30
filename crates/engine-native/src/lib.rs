@@ -90,6 +90,7 @@ struct SchedulerState {
     active_count: usize,
     fatal_error: Option<String>,
     total_downloaded: u64,
+    total_disk_written: u64,
     route_fails: Vec<u32>,
     winning_idx: usize,
     allow_parallel_routes: bool,
@@ -188,6 +189,7 @@ impl NativeEngine {
                     task.speed_bps = 0;
                     task.eta_secs = Some(0);
                     task.active_threads = 0;
+                    task.disk_write_bps = 0;
                     task.error = None;
                     if let Some(total) = task.total_bytes {
                         task.downloaded_bytes = total;
@@ -196,12 +198,14 @@ impl NativeEngine {
                 Err(SwiftPullError::Cancelled) => {
                     task.status = TaskStatus::Paused;
                     task.speed_bps = 0;
+                    task.disk_write_bps = 0;
                     task.eta_secs = None;
                     task.active_threads = 0;
                 }
                 Err(e) => {
                     task.status = TaskStatus::Failed;
                     task.speed_bps = 0;
+                    task.disk_write_bps = 0;
                     task.eta_secs = None;
                     task.active_threads = 0;
                     task.error = Some(e.to_string());
@@ -402,6 +406,7 @@ impl NativeEngine {
 
         task.status = TaskStatus::Verifying;
         task.speed_bps = 0;
+        task.disk_write_bps = 0;
         task.active_threads = 0;
         task.updated_at = Utc::now();
         let _ = self.storage.upsert_task(task);
@@ -482,6 +487,7 @@ impl NativeEngine {
             active_count: 0,
             fatal_error: None,
             total_downloaded: initial_downloaded,
+            total_disk_written: 0,
             route_fails: vec![0; route_count],
             winning_idx: initial_route_idx,
             allow_parallel_routes: total_bytes > 2 * 1024 * 1024,
@@ -709,6 +715,7 @@ impl NativeEngine {
 
         // Telemetry loop until all workers finish or cancel is triggered.
         let mut last_bytes = initial_downloaded;
+        let mut last_disk = 0u64;
         let mut last_tick = Instant::now();
         let mut last_persist = Instant::now();
 
@@ -718,7 +725,7 @@ impl NativeEngine {
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {},
             }
 
-            let (done_all, active, downloaded, segments_snap, fatal_err, max_conc, cfg_conc, rl_hits) = {
+            let (done_all, active, downloaded, disk_written, segments_snap, fatal_err, max_conc, cfg_conc, rl_hits) = {
                 let st = sched.lock();
                 let all_done = st.pending_queue.is_empty() && st.active_count == 0;
                 let segs: Vec<SegmentState> = st.segments.iter().map(|s| s.state.clone()).collect();
@@ -726,6 +733,7 @@ impl NativeEngine {
                     all_done,
                     st.active_count,
                     st.total_downloaded,
+                    st.total_disk_written,
                     segs,
                     st.fatal_error.clone(),
                     st.max_concurrency,
@@ -736,12 +744,17 @@ impl NativeEngine {
 
             let elapsed = last_tick.elapsed().as_secs_f64().max(0.001);
             let delta = downloaded.saturating_sub(last_bytes);
+            let disk_delta = disk_written.saturating_sub(last_disk);
             let speed = (delta as f64 / elapsed) as u64;
+            let disk_bps = (disk_delta as f64 / elapsed) as u64;
             last_bytes = downloaded;
+            last_disk = disk_written;
             last_tick = Instant::now();
 
             task.downloaded_bytes = downloaded;
             task.speed_bps = speed;
+            task.disk_write_bps = disk_bps;
+            task.peak_speed_bps = task.peak_speed_bps.max(speed);
             task.active_threads = active as u8;
             task.eta_secs = if speed > 0 && total_bytes > downloaded {
                 Some((total_bytes - downloaded) / speed)
@@ -761,15 +774,22 @@ impl NativeEngine {
             }
             task.segments = segments_snap;
             task.updated_at = Utc::now();
+
+            if cancel.is_cancelled() {
+                let _ = self.storage.upsert_task(task);
+                let _ = self.storage.replace_segments(&task.id, &task.segments);
+                break;
+            }
+
             (self.on_update)(task);
 
-            if last_persist.elapsed() >= Duration::from_millis(750) || done_all || cancel.is_cancelled() {
+            if last_persist.elapsed() >= Duration::from_millis(750) || done_all {
                 let _ = self.storage.upsert_task(task);
                 let _ = self.storage.replace_segments(&task.id, &task.segments);
                 last_persist = Instant::now();
             }
 
-            if done_all || fatal_err.is_some() || cancel.is_cancelled() {
+            if done_all || fatal_err.is_some() {
                 break;
             }
         }
@@ -855,12 +875,17 @@ impl NativeEngine {
             downloaded += chunk.len() as u64;
 
             if last_tick.elapsed() >= Duration::from_millis(250) {
+                if cancel.is_cancelled() {
+                    return Err(SwiftPullError::Cancelled);
+                }
                 let elapsed = last_tick.elapsed().as_secs_f64().max(0.001);
                 let speed = ((downloaded - last_bytes) as f64 / elapsed) as u64;
                 last_bytes = downloaded;
                 last_tick = Instant::now();
                 task.downloaded_bytes = downloaded;
                 task.speed_bps = speed;
+                task.disk_write_bps = speed;
+                task.peak_speed_bps = task.peak_speed_bps.max(speed);
                 task.active_threads = 1;
                 task.eta_secs = task.total_bytes.and_then(|t| {
                     if speed > 0 && t > downloaded {
@@ -1041,6 +1066,7 @@ async fn download_segment_range(
             let delta = new_dl.saturating_sub(seg.downloaded);
             seg.downloaded = new_dl;
             st.total_downloaded = st.total_downloaded.saturating_add(delta);
+            st.total_disk_written = st.total_disk_written.saturating_add(written);
         }
 
         if pos > current_end {

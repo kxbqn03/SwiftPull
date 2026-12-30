@@ -519,6 +519,109 @@ pub fn render_speed_sparkline(history: &[u64], dark: bool, height_px: f32) -> An
         .into_any_element()
 }
 
+/// Steam-inspired dual-channel per-task telemetry graph:
+/// Cyan vertical bars = live network rate; Emerald floating ticks = live disk write rate.
+pub fn render_steam_telemetry_graph(
+    net_history: &[u64],
+    disk_history: &[u64],
+    dark: bool,
+) -> AnyElement {
+    let slots = 24usize;
+    let chart_h = 30.0f32;
+    let max_net = net_history.iter().copied().max().unwrap_or(0);
+    let max_disk = disk_history.iter().copied().max().unwrap_or(0);
+    let scale = max_net.max(max_disk).max(64 * 1024) as f32;
+
+    let bg = col(if dark { 0x070b148a } else { 0xe2e8f080 });
+    let border = col(if dark { 0xffffff14 } else { 0x0f172a14 });
+    let grid_line = col(if dark { 0xffffff0e } else { 0x0f172a0e });
+    let idle_bar = col(if dark { 0xffffff12 } else { 0x0f172a12 });
+    let net_low = col(if dark { 0x38bdf855 } else { 0x0ea5e952 });
+    let net_high = col(if dark { 0x38bdf8d8 } else { 0x0284c7d8 });
+    let disk_col = col(if dark { 0x34d399ff } else { 0x059669ff });
+
+    let net_offset = slots.saturating_sub(net_history.len());
+    let disk_offset = slots.saturating_sub(disk_history.len());
+
+    let mut cols = Vec::with_capacity(slots);
+    for i in 0..slots {
+        let nv = if i >= net_offset {
+            let idx = i - net_offset;
+            let start = net_history.len().saturating_sub(slots);
+            net_history.get(start + idx).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let dv = if i >= disk_offset {
+            let idx = i - disk_offset;
+            let start = disk_history.len().saturating_sub(slots);
+            disk_history.get(start + idx).copied().unwrap_or(0)
+        } else {
+            0
+        };
+
+        let n_ratio = (nv as f32 / scale).clamp(0.0, 1.0);
+        let d_ratio = (dv as f32 / scale).clamp(0.0, 1.0);
+        let bar_h = if nv == 0 {
+            2.0
+        } else {
+            (n_ratio * chart_h).max(3.5)
+        };
+        let bar_col = if nv == 0 {
+            idle_bar
+        } else if n_ratio > 0.55 {
+            net_high
+        } else {
+            net_low
+        };
+
+        let mut slot = div()
+            .relative()
+            .w(px(5.))
+            .h(px(chart_h))
+            .flex()
+            .items_end()
+            .child(div().w_full().h(px(bar_h)).rounded_t_sm().bg(bar_col));
+
+        if dv > 0 {
+            let tick_bottom = (d_ratio * (chart_h - 3.0)).clamp(1.0, chart_h - 3.0);
+            slot = slot.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(tick_bottom))
+                    .h(px(2.5))
+                    .rounded_full()
+                    .bg(disk_col),
+            );
+        }
+        cols.push(slot);
+    }
+
+    div()
+        .relative()
+        .px_2()
+        .py_1()
+        .rounded_lg()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .flex_shrink_0()
+        // subtle horizontal 50% reference line
+        .child(
+            div()
+                .absolute()
+                .left_1()
+                .right_1()
+                .top(px(chart_h * 0.5 + 4.0))
+                .h(px(1.))
+                .bg(grid_line),
+        )
+        .child(h_flex().gap(px(2.)).items_end().children(cols))
+        .into_any_element()
+}
+
 pub fn render_liquid_progress(
     id_prefix: &str,
     pct: f32,

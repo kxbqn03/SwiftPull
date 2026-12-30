@@ -580,6 +580,14 @@ pub struct DownloadTask {
     pub total_bytes: Option<u64>,
     pub downloaded_bytes: u64,
     pub speed_bps: u64,
+    #[serde(default)]
+    pub disk_write_bps: u64,
+    #[serde(default)]
+    pub peak_speed_bps: u64,
+    #[serde(skip)]
+    pub net_history: Vec<u64>,
+    #[serde(skip)]
+    pub disk_history: Vec<u64>,
     pub eta_secs: Option<u64>,
     pub active_threads: u8,
     #[serde(default)]
@@ -622,6 +630,10 @@ impl DownloadTask {
             total_bytes: None,
             downloaded_bytes: 0,
             speed_bps: 0,
+            disk_write_bps: 0,
+            peak_speed_bps: 0,
+            net_history: Vec::new(),
+            disk_history: Vec::new(),
             eta_secs: None,
             active_threads: 0,
             segments: Vec::new(),

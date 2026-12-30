@@ -72,6 +72,7 @@ impl AppSnapshot {
 
 struct ControllerState {
     tasks: HashMap<TaskId, DownloadTask>,
+    pending_status: HashMap<TaskId, (TaskStatus, std::time::Instant)>,
     push_logs: Vec<IncomingPushLog>,
     health: Vec<BackendHealth>,
     managed_engines: Vec<ManagedEngineStatus>,
@@ -169,6 +170,7 @@ impl AppController {
 
         let state = Arc::new(RwLock::new(ControllerState {
             tasks: task_map,
+            pending_status: HashMap::new(),
             push_logs,
             health: vec![BackendHealth {
                 backend: BackendKind::Native,
@@ -193,13 +195,32 @@ impl AppController {
         let on_update = Arc::new(move |task: &DownloadTask| {
             let terminal_or_paused = {
                 let mut st = state_for_cb.write();
-                let prev = st.tasks.get(&task.id).map(|t| t.status);
-                st.tasks.insert(task.id.clone(), task.clone());
+                let now_inst = std::time::Instant::now();
+                if let Some(&(expected, until)) = st.pending_status.get(&task.id) {
+                    if now_inst < until
+                        && expected == TaskStatus::Paused
+                        && matches!(task.status, TaskStatus::Downloading | TaskStatus::Probing)
+                    {
+                        return;
+                    }
+                    if task.status == expected || now_inst >= until {
+                        st.pending_status.remove(&task.id);
+                    }
+                }
+                let prev = st.tasks.get(&task.id);
+                let prev_status = prev.map(|t| t.status);
+                let mut merged = task.clone();
+                if let Some(old) = prev {
+                    merged.net_history = old.net_history.clone();
+                    merged.disk_history = old.disk_history.clone();
+                    merged.peak_speed_bps = merged.peak_speed_bps.max(old.peak_speed_bps);
+                }
+                st.tasks.insert(merged.id.clone(), merged);
                 st.version = st.version.wrapping_add(1);
                 matches!(
                     task.status,
                     TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Paused
-                ) && prev != Some(task.status)
+                ) && prev_status != Some(task.status)
             };
             if terminal_or_paused {
                 notify_for_cb.notify_one();
@@ -757,16 +778,37 @@ impl AppController {
         };
         if task.status == TaskStatus::Queued {
             task.status = TaskStatus::Paused;
+            task.speed_bps = 0;
+            task.disk_write_bps = 0;
+            task.eta_secs = None;
             task.updated_at = Utc::now();
             let _ = self.storage.upsert_task(&task);
             let mut st = self.state.write();
+            st.pending_status.remove(id);
             st.tasks.insert(task.id.clone(), task);
             st.version = st.version.wrapping_add(1);
             return Ok(());
         }
+        let guard_until = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        task.status = TaskStatus::Paused;
+        task.speed_bps = 0;
+        task.disk_write_bps = 0;
+        task.active_threads = 0;
+        task.eta_secs = None;
+        task.updated_at = Utc::now();
+        {
+            let mut st = self.state.write();
+            st.pending_status
+                .insert(id.clone(), (TaskStatus::Paused, guard_until));
+            st.tasks.insert(task.id.clone(), task.clone());
+            st.version = st.version.wrapping_add(1);
+        }
+        let _ = self.storage.upsert_task(&task);
+
         if task.backend == BackendKind::Native {
             let res = self.engine.pause(id);
             self.queue_notify.notify_one();
+            self.pump_queue();
             return res;
         }
         if let Some(gid) = task.external_gid.clone() {
@@ -789,16 +831,6 @@ impl AppController {
                 notify.notify_one();
             });
         }
-        task.status = TaskStatus::Paused;
-        task.speed_bps = 0;
-        task.active_threads = 0;
-        task.updated_at = Utc::now();
-        let _ = self.storage.upsert_task(&task);
-        {
-            let mut st = self.state.write();
-            st.tasks.insert(task.id.clone(), task);
-            st.version = st.version.wrapping_add(1);
-        }
         self.pump_queue();
         Ok(())
     }
@@ -808,6 +840,7 @@ impl AppController {
         let Some(mut task) = task_opt else {
             return Ok(());
         };
+        let prev_status = task.status;
         let cfg = self.config();
         if parser::is_github_release_url(&task.url) {
             task.mirror_urls = parser::build_github_mirrors(&task.url, &cfg.github_mirrors);
@@ -830,13 +863,25 @@ impl AppController {
             let _ = self.storage.upsert_task(&task);
             {
                 let mut st = self.state.write();
+                st.pending_status.remove(id);
                 st.tasks.insert(task.id.clone(), task);
                 st.version = st.version.wrapping_add(1);
             }
             self.pump_queue();
             return Ok(());
         }
+        let guard_until = std::time::Instant::now() + std::time::Duration::from_secs(6);
         let req = task.to_request();
+        task.status = TaskStatus::Downloading;
+        task.error = None;
+        task.updated_at = Utc::now();
+        {
+            let mut st = self.state.write();
+            st.pending_status
+                .insert(id.clone(), (TaskStatus::Downloading, guard_until));
+            st.tasks.insert(task.id.clone(), task.clone());
+            st.version = st.version.wrapping_add(1);
+        }
         let state = self.state.clone();
         let storage = self.storage.clone();
         let sidecars = self.sidecars.clone();
@@ -846,17 +891,20 @@ impl AppController {
                 if !engine_adapters::sidecar::is_local_port_open(port) {
                     if let Err(e) = sidecars.install_and_start(kind, &cfg).await {
                         task.status = TaskStatus::Failed;
+                        task.speed_bps = 0;
+                        task.disk_write_bps = 0;
                         task.error = Some(format!("内置 {} 启动失败: {e}", kind.label()));
                         task.updated_at = Utc::now();
                         let _ = storage.upsert_task(&task);
                         let mut st = state.write();
+                        st.pending_status.remove(&task.id);
                         st.tasks.insert(task.id.clone(), task);
                         st.version = st.version.wrapping_add(1);
                         return;
                     }
                 }
             }
-            if task.status != TaskStatus::Failed {
+            if prev_status != TaskStatus::Failed {
                 if let Some(gid) = task.external_gid.clone() {
                     let res = match task.backend {
                         BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2.clone()).unpause(&gid).await,
@@ -870,8 +918,14 @@ impl AppController {
                         task.updated_at = Utc::now();
                         let _ = storage.upsert_task(&task);
                         let mut st = state.write();
-                        st.tasks.insert(task.id.clone(), task);
-                        st.version = st.version.wrapping_add(1);
+                        if !st
+                            .pending_status
+                            .get(&task.id)
+                            .is_some_and(|(expected, _)| *expected == TaskStatus::Paused)
+                        {
+                            st.tasks.insert(task.id.clone(), task);
+                            st.version = st.version.wrapping_add(1);
+                        }
                         return;
                     }
                 }
@@ -891,14 +945,25 @@ impl AppController {
                 }
                 Err(e) => {
                     task.status = TaskStatus::Failed;
+                    task.speed_bps = 0;
+                    task.disk_write_bps = 0;
                     task.error = Some(e.to_string());
                 }
             }
             task.updated_at = Utc::now();
             let _ = storage.upsert_task(&task);
             let mut st = state.write();
-            st.tasks.insert(task.id.clone(), task);
-            st.version = st.version.wrapping_add(1);
+            if task.status == TaskStatus::Failed {
+                st.pending_status.remove(&task.id);
+            }
+            if !st
+                .pending_status
+                .get(&task.id)
+                .is_some_and(|(expected, _)| *expected == TaskStatus::Paused)
+            {
+                st.tasks.insert(task.id.clone(), task);
+                st.version = st.version.wrapping_add(1);
+            }
         });
         Ok(())
     }
@@ -1312,6 +1377,8 @@ impl AppController {
         self.rt.spawn(async move {
             let mut miss_counts: std::collections::HashMap<TaskId, u32> =
                 std::collections::HashMap::new();
+            let mut last_ext_completed: std::collections::HashMap<TaskId, (u64, std::time::Instant)> =
+                std::collections::HashMap::new();
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -1322,36 +1389,66 @@ impl AppController {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                 }
 
-                // Sample rolling 24-point throughput history every second for the UI Sparkline
+                // Sample rolling 24-point global + per-task Steam telemetry every second
                 {
                     let mut st = state.write();
-                    let cur_speed: u64 = st
-                        .tasks
-                        .values()
-                        .filter(|t| t.status == TaskStatus::Downloading)
-                        .map(|t| t.speed_bps)
-                        .sum();
+                    let now_inst = std::time::Instant::now();
+                    st.pending_status.retain(|_, (_, until)| *until > now_inst);
+
+                    let mut cur_speed: u64 = 0;
+                    let mut has_active = false;
+                    for t in st.tasks.values_mut() {
+                        if matches!(
+                            t.status,
+                            TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Verifying
+                        ) {
+                            has_active = true;
+                            if t.status == TaskStatus::Downloading {
+                                cur_speed = cur_speed.saturating_add(t.speed_bps);
+                            }
+                            t.net_history.push(t.speed_bps);
+                            if t.net_history.len() > 24 {
+                                let excess = t.net_history.len() - 24;
+                                t.net_history.drain(0..excess);
+                            }
+                            t.disk_history.push(t.disk_write_bps);
+                            if t.disk_history.len() > 24 {
+                                let excess = t.disk_history.len() - 24;
+                                t.disk_history.drain(0..excess);
+                            }
+                        }
+                    }
                     let prev_speed = st.speed_history.last().copied().unwrap_or(0);
                     st.speed_history.push(cur_speed);
                     if st.speed_history.len() > 24 {
                         let excess = st.speed_history.len() - 24;
                         st.speed_history.drain(0..excess);
                     }
-                    if cur_speed != prev_speed || cur_speed > 0 {
+                    if has_active || cur_speed != prev_speed || cur_speed > 0 {
                         st.version = st.version.wrapping_add(1);
                     }
                 }
 
                 let (cfg, targets): (AppConfig, Vec<(TaskId, BackendKind, String, TaskStatus)>) = {
                     let st = state.read();
+                    let now_inst = std::time::Instant::now();
                     let list = st
                         .tasks
                         .values()
                         .filter(|t| {
+                            let pause_pending = st
+                                .pending_status
+                                .get(&t.id)
+                                .is_some_and(|&(exp, until)| {
+                                    exp == TaskStatus::Paused && until > now_inst
+                                });
                             matches!(
                                 t.backend,
                                 BackendKind::Aria2 | BackendKind::Motrix | BackendKind::Gopeed
-                            ) && !matches!(t.status, TaskStatus::Completed | TaskStatus::Failed)
+                            ) && !matches!(
+                                t.status,
+                                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Paused
+                            ) && !pause_pending
                                 && t.external_gid.is_some()
                         })
                         .filter_map(|t| {
@@ -1365,12 +1462,14 @@ impl AppController {
 
                 if targets.is_empty() {
                     miss_counts.clear();
+                    last_ext_completed.clear();
                     continue;
                 }
 
                 let active_ids: std::collections::HashSet<TaskId> =
                     targets.iter().map(|(id, _, _, _)| id.clone()).collect();
                 miss_counts.retain(|id, _| active_ids.contains(id));
+                last_ext_completed.retain(|id, _| active_ids.contains(id));
 
                 let mut updates = Vec::new();
                 let mut errors: Vec<(TaskId, u32, String)> = Vec::new();
@@ -1414,8 +1513,29 @@ impl AppController {
                 {
                     let mut st = state.write();
                     let now = Utc::now();
+                    let now_inst = std::time::Instant::now();
                     for (task_id, prog) in updates {
+                        if let Some(&(expected, until)) = st.pending_status.get(&task_id) {
+                            if now_inst < until {
+                                if expected == TaskStatus::Paused
+                                    && prog.status != TaskStatus::Paused
+                                {
+                                    continue;
+                                }
+                                if expected == TaskStatus::Downloading
+                                    && prog.status == TaskStatus::Paused
+                                {
+                                    continue;
+                                }
+                            }
+                            if prog.status == expected || now_inst >= until {
+                                st.pending_status.remove(&task_id);
+                            }
+                        }
                         if let Some(t) = st.tasks.get_mut(&task_id) {
+                            if t.status == TaskStatus::Paused {
+                                continue;
+                            }
                             let prev_status = t.status;
                             if let Some(bt_name) = prog.bittorrent_name.as_deref() {
                                 let cur_lower = t.filename.to_ascii_lowercase();
@@ -1434,6 +1554,7 @@ impl AppController {
                                 t.status = TaskStatus::Downloading;
                                 t.error = Some("已获取 BT 元数据，正在下载文件...".to_string());
                                 t.updated_at = now;
+                                last_ext_completed.remove(&task_id);
                                 persist_list.push(t.clone());
                                 changed = true;
                                 continue;
@@ -1449,8 +1570,29 @@ impl AppController {
                             if prog.total_bytes.is_some() {
                                 t.total_bytes = prog.total_bytes;
                             }
+                            let disk_bps = if prog.status == TaskStatus::Downloading {
+                                match last_ext_completed.insert(
+                                    task_id.clone(),
+                                    (prog.downloaded_bytes, now_inst),
+                                ) {
+                                    Some((prev_dl, prev_at)) => {
+                                        let dt = now_inst
+                                            .saturating_duration_since(prev_at)
+                                            .as_secs_f64()
+                                            .max(0.2);
+                                        let delta = prog.downloaded_bytes.saturating_sub(prev_dl);
+                                        (delta as f64 / dt) as u64
+                                    }
+                                    None => 0,
+                                }
+                            } else {
+                                last_ext_completed.remove(&task_id);
+                                0
+                            };
                             t.downloaded_bytes = prog.downloaded_bytes;
                             t.speed_bps = prog.speed_bps;
+                            t.disk_write_bps = disk_bps;
+                            t.peak_speed_bps = t.peak_speed_bps.max(prog.speed_bps);
                             t.active_threads = prog.active_threads;
                             t.eta_secs = match (prog.speed_bps, t.total_bytes) {
                                 (s, Some(total)) if s > 0 && total > t.downloaded_bytes => {
@@ -1488,7 +1630,19 @@ impl AppController {
                         }
                     }
                     for (task_id, count, err_msg) in errors {
+                        let pause_guarded = st
+                            .pending_status
+                            .get(&task_id)
+                            .is_some_and(|&(exp, until)| {
+                                exp == TaskStatus::Paused && until > now_inst
+                            });
+                        if pause_guarded {
+                            continue;
+                        }
                         if let Some(t) = st.tasks.get_mut(&task_id) {
+                            if t.status == TaskStatus::Paused {
+                                continue;
+                            }
                             let lower = err_msg.to_ascii_lowercase();
                             let missing = lower.contains("not found")
                                 || lower.contains("gid")
@@ -1496,12 +1650,14 @@ impl AppController {
                             if missing || count >= 5 {
                                 t.status = TaskStatus::Failed;
                                 t.speed_bps = 0;
+                                t.disk_write_bps = 0;
                                 t.active_threads = 0;
                                 t.error = Some(format!(
                                     "外部引擎中未找到该任务或引擎已重启（{err_msg}），请点击重试"
                                 ));
                                 t.updated_at = now;
                                 miss_counts.remove(&task_id);
+                                last_ext_completed.remove(&task_id);
                                 persist_list.push(t.clone());
                                 changed = true;
                                 wake_queue = true;
@@ -1843,6 +1999,53 @@ mod tests {
 
         // Second failover is blocked (prevents infinite loops)
         assert!(!ctrl.try_auto_failover(&"fo-1".to_string(), "failed again"));
+
+        ctrl.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pause_guard_blocks_stale_downloading_update() {
+        let dir = std::env::temp_dir().join(format!("swp_pg_{}", new_task_id()));
+        let cfg_store = ConfigStore::new(dir.join("config.toml"));
+        let secrets = SecretStore::new(
+            format!("SwiftPullTestPG-{}", new_task_id()),
+            dir.join("secrets.bin"),
+        );
+        let storage = Storage::open_in_memory().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.rpc_enabled = false;
+        cfg.auto_check_updates = false;
+
+        let ctrl = AppController::new_with_deps(storage, cfg_store, secrets, cfg).unwrap();
+
+        let mut task = DownloadTask::from_request(
+            "pg-1".into(),
+            DownloadRequest::new("https://example.com/big.iso", dir.clone()),
+        );
+        task.backend = BackendKind::Aria2;
+        task.status = TaskStatus::Downloading;
+        task.speed_bps = 10_000_000;
+        task.disk_write_bps = 9_500_000;
+        task.external_gid = Some("fake-gid".into());
+        {
+            let mut st = ctrl.state.write();
+            st.tasks.insert(task.id.clone(), task);
+        }
+
+        ctrl.pause_task(&"pg-1".to_string()).unwrap();
+
+        {
+            let st = ctrl.state.read();
+            let t = st.tasks.get("pg-1").unwrap();
+            assert_eq!(t.status, TaskStatus::Paused);
+            assert_eq!(t.speed_bps, 0);
+            assert_eq!(t.disk_write_bps, 0);
+            assert!(st
+                .pending_status
+                .get("pg-1")
+                .is_some_and(|(s, _)| *s == TaskStatus::Paused));
+        }
 
         ctrl.shutdown();
         let _ = fs::remove_dir_all(dir);

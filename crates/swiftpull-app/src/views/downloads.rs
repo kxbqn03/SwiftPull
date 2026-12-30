@@ -444,7 +444,35 @@ fn render_task_card(
         status,
         TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::Verifying
     );
+    let show_steam_telemetry = is_running
+        || (status == TaskStatus::Paused
+            && (task.downloaded_bytes > 0
+                || !task.net_history.is_empty()
+                || task.peak_speed_bps > 0));
     let enter_ms = 180u64 + (idx.min(6) as u64) * 32;
+    let net_accent = tokens.accent_start;
+    let disk_accent = Hsla::from(rgb(if dark { 0x34d399 } else { 0x059669 }));
+    let prog_accent = Hsla::from(rgb(if dark { 0xa5b4fc } else { 0x4f46e5 }));
+    let peak_text = if task.peak_speed_bps > 0 {
+        format!("峰值 {}", format_speed(task.peak_speed_bps))
+    } else {
+        "网络速率".to_string()
+    };
+    let disk_main = if status == TaskStatus::Verifying {
+        "校验落盘".to_string()
+    } else {
+        format_speed(task.disk_write_bps)
+    };
+    let prog_main = if is_indeterminate {
+        "探测中".to_string()
+    } else {
+        format!("{pct:.1}%")
+    };
+    let prog_sub = if status == TaskStatus::Downloading && task.eta_secs.is_some() {
+        format!("{size_text} · 剩余 {}", format_eta(task.eta_secs))
+    } else {
+        size_text.clone()
+    };
 
     h_flex()
         .w_full()
@@ -565,6 +593,132 @@ fn render_task_card(
                                 ),
                         ),
                 )
+                // Steam-style per-task telemetry strip: Network | Disk Write | Progress + Dual Graph
+                .when(show_steam_telemetry, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(tokens.border)
+                            .bg(tokens.well_bg)
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .gap_5()
+                                    .items_center()
+                                    .flex_wrap()
+                                    // 1. Network Speed
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(div().text_xs().text_color(net_accent).child(IconName::Download))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(net_accent)
+                                                            .child(format_speed(task.speed_bps)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(peak_text.clone()),
+                                            ),
+                                    )
+                                    // 2. Disk Write Speed
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(div().text_xs().text_color(disk_accent).child(IconName::HardDrive))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(disk_accent)
+                                                            .child(disk_main.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("磁盘写入"),
+                                            ),
+                                    )
+                                    // 3. Progress & ETA
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(prog_accent)
+                                                            .child(prog_main.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(prog_sub.clone()),
+                                            ),
+                                    ),
+                            )
+                            // Right: Steam-style dual-channel live graph (Network bars + Disk ticks)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(net_accent))
+                                                    .child("网"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(disk_accent))
+                                                    .child("盘"),
+                                            ),
+                                    )
+                                    .child(theme_glass::render_steam_telemetry_graph(
+                                        &task.net_history,
+                                        &task.disk_history,
+                                        dark,
+                                    )),
+                            ),
+                    )
+                })
                 // Precision Liquid Progress Bar (scanner for indeterminate/BT metadata!)
                 .child(theme_glass::render_liquid_progress(
                     &task.id,
@@ -610,12 +764,14 @@ fn render_task_card(
                             h_flex()
                                 .gap_3()
                                 .items_center()
-                                .child(if is_indeterminate {
-                                    "探测中".to_string()
-                                } else {
-                                    format!("{pct:.1}%")
+                                .when(!show_steam_telemetry, |el| {
+                                    el.child(if is_indeterminate {
+                                        "探测中".to_string()
+                                    } else {
+                                        format!("{pct:.1}%")
+                                    })
+                                    .child(size_text)
                                 })
-                                .child(size_text)
                                 .when(task.active_threads > 0, |el| {
                                     let is_bt = task.origin == SourceOrigin::BitTorrent
                                         || task.category == TaskCategory::Torrent;
@@ -634,7 +790,7 @@ fn render_task_card(
                             h_flex()
                                 .gap_3()
                                 .items_center()
-                                .when(status == TaskStatus::Downloading && task.speed_bps > 0, |el| {
+                                .when(!show_steam_telemetry && status == TaskStatus::Downloading && task.speed_bps > 0, |el| {
                                     el.child(
                                         h_flex()
                                             .gap_1p5()
