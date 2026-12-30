@@ -1,15 +1,21 @@
 {
   "manifest_version": 3,
-  "name": "SwiftPull Companion",
-  "version": "0.3.0",
-  "description": "自动接管浏览器大文件下载并透传 Cookie / Referer / User-Agent 至本地 SwiftPull 多线程引擎",
-  "permissions": ["downloads", "cookies", "storage", "notifications"],
+  "name": "SwiftPull 浏览器伴侣",
+  "version": "0.3.4",
+  "description": "一键下载 B站/抖音/YouTube 视频音频、右键菜单直发下载，并自动接管大文件下载透传 Cookie 至本地 SwiftPull",
+  "permissions": ["downloads", "cookies", "storage", "notifications", "tabs", "contextMenus"],
   "host_permissions": ["<all_urls>", "http://127.0.0.1/*"],
+  "icons": {
+    "128": "icon-128.png"
+  },
   "background": {
     "service_worker": "background.js"
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "SwiftPull 浏览器接管"
+    "default_title": "SwiftPull — 一键下载视频 / 接管下载",
+    "default_icon": {
+      "128": "icon-128.png"
+    }
   }
 }

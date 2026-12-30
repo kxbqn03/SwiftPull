@@ -472,8 +472,148 @@ impl AppController {
 
     pub fn submit_task(&self, mut req: DownloadRequest) -> AppResult<TaskId> {
         let cfg = self.config();
+        let trimmed_in = req.url.trim().to_string();
+        if !trimmed_in.starts_with("http://")
+            && !trimmed_in.starts_with("https://")
+            && !core_model::is_magnet_url(&trimmed_in)
+            && !core_model::is_torrent_target(&trimmed_in)
+            && !core_model::is_metalink_target(&trimmed_in)
+            && !core_model::is_ftp_or_sftp_url(&trimmed_in)
+            && !trimmed_in.to_ascii_lowercase().starts_with("thunder://")
+        {
+            if let Some(extracted) = core_model::extract_first_http_url(&trimmed_in) {
+                req.url = extracted;
+            }
+        }
         if let Some(decoded) = parser::decode_thunder_url(&req.url) {
             req.url = decoded;
+        }
+        // Automatically route video-site URLs (from browser extension, Remote Drop, MCP, or Omni-Bar)
+        // to our cookie-free Douyin resolver or H.264+AAC yt-dlp streaming worker!
+        if core_model::is_video_site_url(&req.url) && !core_model::is_m3u8_url(&req.url) {
+            let clean_url = core_model::extract_first_http_url(&req.url)
+                .unwrap_or_else(|| req.url.trim().to_string());
+            let audio_only = req
+                .headers
+                .get("x-swiftpull-media-mode")
+                .is_some_and(|v| v.eq_ignore_ascii_case("audio"));
+            let title_hint = req
+                .filename
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "在线视频".to_string());
+
+            if core_model::is_douyin_url(&clean_url) {
+                let save_dir = cfg.default_save_dir.join("视频影音");
+                let task_id = new_task_id();
+                let mut init_req = DownloadRequest::new(clean_url.clone(), save_dir);
+                init_req.filename = Some(format!("{}.mp4", core_model::sanitize_filename(&title_hint)));
+                init_req.backend = BackendKind::Native;
+                init_req.manual_backend = true;
+                init_req.origin = core_model::SourceOrigin::MediaYtDlp;
+                let mut task = DownloadTask::from_request(task_id.clone(), init_req);
+                task.category = TaskCategory::Video;
+                task.status = TaskStatus::Probing;
+                task.route_reason = Some("抖音免 Cookie 无水印直链解析".to_string());
+                task.error = Some("正在解析抖音 1080P 无水印直链...".to_string());
+                self.storage.upsert_task(&task)?;
+                {
+                    let mut st = self.state.write();
+                    st.tasks.insert(task.id.clone(), task);
+                    st.version = st.version.wrapping_add(1);
+                }
+                let ctrl = self.clone();
+                let tid_bg = task_id.clone();
+                self.rt.spawn(async move {
+                    match engine_adapters::media::probe_douyin_no_watermark(&clean_url).await {
+                        Ok(probed) => {
+                            let best = probed.formats.into_iter().find(|f| f.direct_url.is_some());
+                            if let Some(fmt) = best {
+                                let dl_url = fmt.direct_url.unwrap_or_default();
+                                let cur_cfg = ctrl.config();
+                                let to_run = {
+                                    let mut st = ctrl.state.write();
+                                    if let Some(t) = st.tasks.get_mut(&tid_bg) {
+                                        let base = core_model::sanitize_filename(probed.title.trim());
+                                        let fname = if base.to_ascii_lowercase().ends_with(&format!(".{}", fmt.ext)) {
+                                            base
+                                        } else {
+                                            format!("{base}.{}", fmt.ext)
+                                        };
+                                        t.url = dl_url;
+                                        t.filename = core_model::unique_filename_in_dir(&t.save_dir, &fname);
+                                        t.total_bytes = fmt.filesize;
+                                        t.threads = cur_cfg.default_threads.clamp(16, 64);
+                                        t.headers.insert(
+                                            "User-Agent".into(),
+                                            engine_adapters::media::DOUYIN_MOBILE_UA.to_string(),
+                                        );
+                                        t.proxy = None;
+                                        t.route_reason = Some(format!("抖音无水印直链 · {}", fmt.resolution));
+                                        t.status = TaskStatus::Queued;
+                                        t.error = None;
+                                        t.updated_at = Utc::now();
+                                        let cloned = t.clone();
+                                        st.version = st.version.wrapping_add(1);
+                                        Some(cloned)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(t) = to_run {
+                                    let _ = ctrl.storage.upsert_task(&t);
+                                    ctrl.pump_queue();
+                                }
+                            } else {
+                                let mut st = ctrl.state.write();
+                                if let Some(t) = st.tasks.get_mut(&tid_bg) {
+                                    t.status = TaskStatus::Failed;
+                                    t.error = Some("未找到可下载的抖音视频直链".to_string());
+                                    let _ = ctrl.storage.upsert_task(t);
+                                    st.version = st.version.wrapping_add(1);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let mut st = ctrl.state.write();
+                            if let Some(t) = st.tasks.get_mut(&tid_bg) {
+                                t.status = TaskStatus::Failed;
+                                t.error = Some(format!("抖音解析失败: {e}"));
+                                let _ = ctrl.storage.upsert_task(t);
+                                st.version = st.version.wrapping_add(1);
+                            }
+                        }
+                    }
+                });
+                return Ok(task_id);
+            }
+
+            let (fmt_id, fmt_label, ext, sub_dir) = if audio_only {
+                (
+                    "bestaudio/best".to_string(),
+                    "仅音频 (MP3)".to_string(),
+                    "mp3".to_string(),
+                    "音频音乐",
+                )
+            } else {
+                (
+                    "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[ext=mp4][vcodec!^=av01][vcodec!^=hev1][vcodec!^=hvc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string(),
+                    "最高画质 (通用 H.264)".to_string(),
+                    "mp4".to_string(),
+                    "视频影音",
+                )
+            };
+            let save_dir = cfg.default_save_dir.join(sub_dir);
+            return self.submit_media_download_task(
+                clean_url,
+                title_hint,
+                fmt_id,
+                fmt_label,
+                ext,
+                true,
+                save_dir,
+                None,
+            );
         }
         if core_model::requires_aria2_compatible_backend(&req.url) {
             if req.origin == core_model::SourceOrigin::Manual {

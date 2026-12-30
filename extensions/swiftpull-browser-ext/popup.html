@@ -2,28 +2,197 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>SwiftPull 接管</title>
+  <title>SwiftPull 浏览器伴侣</title>
   <style>
-    body { width: 280px; margin: 0; padding: 14px; font-family: "Microsoft YaHei UI", sans-serif; background: #0b1120; color: #e2e8f0; }
-    h3 { margin: 0 0 10px; font-size: 15px; color: #38bdf8; }
-    label { display: block; font-size: 12px; color: #94a3b8; margin-top: 8px; }
-    input[type="text"], input[type="number"] { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; }
-    .row { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; font-size: 13px; }
-    button { width: 100%; margin-top: 12px; padding: 8px; border: 0; border-radius: 8px; background: #0ea5e9; color: #fff; font-weight: 600; cursor: pointer; }
-    #status { margin-top: 8px; font-size: 12px; color: #34d399; }
+    * { box-sizing: border-box; }
+    body {
+      width: 340px;
+      margin: 0;
+      padding: 14px;
+      font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+      background: radial-gradient(circle at top right, #16243d 0%, #0b1120 65%);
+      color: #e2e8f0;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .brand img {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+    }
+    .brand h3 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .pill {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      background: rgba(100, 116, 139, 0.25);
+      color: #94a3b8;
+    }
+    .pill.ok { background: rgba(34, 197, 94, 0.18); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .pill.err { background: rgba(239, 68, 68, 0.18); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .card {
+      background: rgba(30, 41, 59, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .card-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: #94a3b8;
+      margin-bottom: 6px;
+    }
+    .page-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #f1f5f9;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-bottom: 3px;
+    }
+    .page-url {
+      font-size: 11px;
+      color: #64748b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-bottom: 8px;
+    }
+    .btn-row {
+      display: flex;
+      gap: 6px;
+    }
+    button {
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary {
+      flex: 1;
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      color: #fff;
+    }
+    .btn-outline {
+      background: rgba(51, 65, 85, 0.8);
+      color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+    }
+    .manual-row {
+      display: flex;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    input[type="text"], input[type="number"] {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 12px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      margin-top: 6px;
+    }
+    label {
+      display: block;
+      font-size: 11px;
+      color: #94a3b8;
+      margin-top: 8px;
+      margin-bottom: 3px;
+    }
+    details summary {
+      font-size: 12px;
+      color: #94a3b8;
+      cursor: pointer;
+      user-select: none;
+    }
+    .hint {
+      font-size: 11px;
+      color: #64748b;
+      margin-top: 6px;
+      line-height: 1.45;
+    }
+    #status {
+      margin-top: 8px;
+      font-size: 12px;
+      min-height: 16px;
+      color: #34d399;
+    }
+    #status.err { color: #f87171; }
   </style>
 </head>
 <body>
-  <h3>SwiftPull 浏览器接管</h3>
-  <div class="row">
-    <span>启用自动接管</span>
-    <input id="enabled" type="checkbox" />
+  <div class="header">
+    <div class="brand">
+      <img src="icon-128.png" alt="SwiftPull" />
+      <h3>SwiftPull 浏览器伴侣</h3>
+    </div>
+    <span id="connPill" class="pill">检测中...</span>
   </div>
-  <label>SwiftPull 本地接口</label>
-  <input id="endpoint" type="text" />
-  <label>接管最小文件大小 (MB，0 表示全部接管)</label>
-  <input id="minSizeMb" type="number" min="0" max="10000" />
-  <button id="save">保存配置</button>
+
+  <div class="card">
+    <div class="card-title">当前页面快捷下载（支持 B站 / 抖音 / YouTube）</div>
+    <div id="pageTitle" class="page-name">读取当前标签页...</div>
+    <div id="pageUrl" class="page-url"></div>
+    <div class="btn-row">
+      <button id="dlVideo" class="btn-primary">一键下载当前页视频</button>
+      <button id="dlAudio" class="btn-outline">仅提取 MP3</button>
+    </div>
+    <div class="hint">也可在网页任意链接或空白处点击鼠标右键，选择「使用 SwiftPull 下载」。</div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">手动直发链接 / 磁力 / 抖音口令</div>
+    <div class="manual-row">
+      <input id="manualUrl" type="text" placeholder="粘贴直链、magnet:、B站或抖音口令..." />
+      <button id="sendManual" class="btn-primary" style="flex:0 0 auto;">下载</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-top:0;">
+      <span>自动接管浏览器大文件下载</span>
+      <input id="enabled" type="checkbox" />
+    </div>
+    <div class="hint">在网页点击安装包 / 压缩包 / 网盘直链（≥设定大小）时自动转交 SwiftPull 多线程加速。</div>
+    <details style="margin-top:8px;">
+      <summary>高级接管设置</summary>
+      <label>SwiftPull 本地接口</label>
+      <input id="endpoint" type="text" />
+      <label>接管最小文件大小 (MB，0 表示全部接管)</label>
+      <input id="minSizeMb" type="number" min="0" max="10000" />
+      <button id="save" class="btn-outline" style="width:100%;margin-top:8px;">保存接管设置</button>
+    </details>
+  </div>
+
   <div id="status"></div>
   <script src="popup.js"></script>
 </body>
