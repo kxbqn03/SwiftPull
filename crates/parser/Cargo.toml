@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 base64.workspace = true
+chrono.workspace = true
 core-model.workspace = true
 engine-native.workspace = true
 qrcode.workspace = true

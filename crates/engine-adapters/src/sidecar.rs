@@ -465,7 +465,113 @@ impl SidecarManager {
                 }
             }
         }
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                if dir.join("ffmpeg.exe").is_file() {
+                    return Some(dir);
+                }
+            }
+        }
         None
+    }
+
+    pub async fn ensure_ffmpeg_dir(&self, cfg: &AppConfig) -> AppResult<PathBuf> {
+        if let Some(dir) = self.locate_ffmpeg_dir() {
+            return Ok(dir);
+        }
+        fs::create_dir_all(&self.inner.engines_dir)
+            .map_err(|e| SwiftPullError::Io(e.to_string()))?;
+        let zip_tmp = self.inner.engines_dir.join("ffmpeg.zip.tmp");
+        let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(detect_local_proxy);
+        let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+        if let Some(p) = proxy {
+            candidates.push((url.to_string(), Some(p)));
+        }
+        for m in &cfg.github_mirrors {
+            let trimmed = m.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                candidates.push((format!("{trimmed}/{url}"), None));
+            }
+        }
+        candidates.push((url.to_string(), None));
+
+        let mut downloaded = false;
+        let mut last_err = String::new();
+        for (cand_url, cand_proxy) in candidates {
+            let mut cb = Client::builder()
+                .connect_timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(300));
+            if let Some(p) = cand_proxy.as_deref() {
+                if let Ok(px) = Proxy::all(p) {
+                    cb = cb.proxy(px);
+                }
+            }
+            let Ok(client) = cb.build() else {
+                continue;
+            };
+            match download_to_file(&client, &cand_url, &zip_tmp).await {
+                Ok(()) => {
+                    downloaded = true;
+                    break;
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&zip_tmp);
+                    last_err = e.to_string();
+                }
+            }
+        }
+        if !downloaded {
+            return Err(SwiftPullError::Backend {
+                backend: "ffmpeg".into(),
+                message: format!("自动下载 ffmpeg 失败: {last_err}"),
+            });
+        }
+
+        let engines_dir = self.inner.engines_dir.clone();
+        let zip_path = zip_tmp.clone();
+        tokio::task::spawn_blocking(move || -> AppResult<PathBuf> {
+            let file = File::open(&zip_path).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+            let mut archive = zip::ZipArchive::new(file).map_err(|e| SwiftPullError::Backend {
+                backend: "ffmpeg".into(),
+                message: format!("解压 ffmpeg 压缩包失败: {e}"),
+            })?;
+            let mut found_ffmpeg = false;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let lower = entry.name().replace('\\', "/").to_ascii_lowercase();
+                let fname = lower.rsplit('/').next().unwrap_or(&lower);
+                if fname == "ffmpeg.exe" || fname == "ffprobe.exe" {
+                    let target = engines_dir.join(fname);
+                    let tmp = engines_dir.join(format!("{fname}.tmp"));
+                    let mut out = File::create(&tmp).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+                    std::io::copy(&mut entry, &mut out).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+                    out.flush().map_err(|e| SwiftPullError::Io(e.to_string()))?;
+                    drop(out);
+                    if target.exists() {
+                        let _ = fs::remove_file(&target);
+                    }
+                    fs::rename(&tmp, &target).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+                    if fname == "ffmpeg.exe" {
+                        found_ffmpeg = true;
+                    }
+                }
+            }
+            let _ = fs::remove_file(&zip_path);
+            if !found_ffmpeg {
+                return Err(SwiftPullError::NotFound("压缩包内未找到 ffmpeg.exe".into()));
+            }
+            Ok(engines_dir)
+        })
+        .await
+        .map_err(|e| SwiftPullError::Io(e.to_string()))?
     }
 
     pub async fn ensure_ytdlp_exe(&self, cfg: &AppConfig) -> AppResult<PathBuf> {

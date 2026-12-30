@@ -1,6 +1,8 @@
-use crate::app::{MediaHubTab, SwiftPullApp};
+use crate::app::{MediaHubTab, Page, SwiftPullApp};
 use crate::theme_glass;
-use core_model::{DownloadRequest, RssFeedConfig, format_bytes, new_task_id};
+use core_model::{
+    DownloadRequest, RssFeedConfig, format_bytes, format_count_cn, format_duration_hms, new_task_id,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -70,6 +72,7 @@ fn render_video_tab(
     let loading = app.media_loading;
     let embed_subs = app.media_embed_subs;
     let probe = app.media_probe.clone();
+    let thumb_img = app.media_thumb_image.clone();
 
     v_flex()
         .w_full()
@@ -81,13 +84,13 @@ fn render_video_tab(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("全平台视频 / 音频解析下载（无黑框托管 yt-dlp + ffmpeg）"),
+                        .child("全平台视频 / 音频解析下载（无黑框托管 yt-dlp + 自动 FFmpeg 混流）"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("支持 Bilibili / YouTube / 抖音 / Vimeo 等 1000+ 站点；首次使用自动从 GitHub 拉取 yt-dlp.exe，支持选画质、仅提取 MP3 音频与内嵌字幕"),
+                        .child("支持 Bilibili / YouTube / 抖音 / Vimeo 等 1000+ 站点；点击下载后立即进入「下载任务」实时显示网速、写入曲线与进度"),
                 )
                 .child(
                     h_flex()
@@ -119,53 +122,171 @@ fn render_video_tab(
         )
         .when_some(probe, |el, res| {
             let url_for_dl = res.url.clone();
+            let url_for_preview = res.url.clone();
+            let url_for_copy = res.url.clone();
+            let title_for_dl = res.title.clone();
+            let mut meta_parts = vec![format!(
+                "UP主/作者: {}",
+                res.uploader.clone().unwrap_or_else(|| "未知".into())
+            )];
+            if let Some(d) = res.duration_secs {
+                meta_parts.push(format!("时长: {}", format_duration_hms(d)));
+            }
+            if let Some(vc) = res.view_count {
+                meta_parts.push(format!("播放: {}", format_count_cn(vc)));
+            }
+            if let Some(dt) = res.upload_date.as_deref() {
+                meta_parts.push(format!("发布: {dt}"));
+            }
+            let meta_line = meta_parts.join(" · ");
+            let desc_opt = res.description.clone();
             el.child(
                 theme_glass::glass_card(dark, mat)
                     .gap_2p5()
                     .child(
                         h_flex()
                             .w_full()
-                            .items_center()
+                            .items_start()
                             .justify_between()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_start()
+                                    .gap_3()
+                                    .child(if let Some(img_arc) = thumb_img.clone() {
+                                        div()
+                                            .w(px(160.))
+                                            .h(px(90.))
+                                            .flex_shrink_0()
+                                            .rounded(px(10.))
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                img(img_arc)
+                                                    .w(px(160.))
+                                                    .h(px(90.))
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .w(px(160.))
+                                            .h(px(90.))
+                                            .flex_shrink_0()
+                                            .rounded(px(10.))
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(cx.theme().secondary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("封面预览加载中"),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(res.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(meta_line),
+                                            )
+                                            .when_some(desc_opt, |v, desc| {
+                                                v.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(desc),
+                                                )
+                                            }),
+                                    ),
+                            )
                             .child(
                                 v_flex()
-                                    .gap_0p5()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(res.title.clone()),
+                                        Button::new("mh-vid-preview")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Globe)
+                                            .label("浏览器预览")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_external_url(&url_for_preview);
+                                                this.notify_msg("已在默认浏览器中打开原视频页面", false, cx);
+                                            })),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "UP主/作者: {} · 时长: {}s",
-                                                res.uploader.unwrap_or_else(|| "未知".into()),
-                                                res.duration_secs.unwrap_or(0)
-                                            )),
+                                        Button::new("mh-vid-copy")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .label("复制链接")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    url_for_copy.clone(),
+                                                ));
+                                                this.notify_msg("已复制视频链接到剪贴板", false, cx);
+                                            })),
                                     ),
                             ),
                     )
                     .children(res.formats.into_iter().enumerate().map(|(idx, fmt)| {
                         let fid = fmt.format_id.clone();
+                        let flabel = if fmt.note.is_empty() {
+                            fmt.resolution.clone()
+                        } else {
+                            format!("{} ({})", fmt.resolution, fmt.note)
+                        };
+                        let fext = fmt.ext.clone();
                         let u = url_for_dl.clone();
+                        let t = title_for_dl.clone();
+                        let is_preset = idx < 3;
                         theme_glass::glass_row(dark, mat)
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 h_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_2()
                                     .items_center()
-                                    .child(Tag::primary().child(fmt.resolution.clone()))
-                                    .child(Tag::secondary().outline().child(fmt.ext.clone()))
+                                    .child(
+                                        if is_preset {
+                                            Tag::primary().child(fmt.resolution.clone())
+                                        } else {
+                                            Tag::secondary().child(fmt.resolution.clone())
+                                        },
+                                    )
+                                    .child(Tag::secondary().outline().child(fmt.ext.to_ascii_uppercase()))
+                                    .when(!fmt.stream_kind.is_empty(), |r| {
+                                        r.child(Tag::info().outline().child(fmt.stream_kind.clone()))
+                                    })
                                     .when(!fmt.note.is_empty(), |r| {
                                         r.child(
                                             div()
                                                 .text_xs()
                                                 .text_color(cx.theme().muted_foreground)
+                                                .truncate()
                                                 .child(fmt.note.clone()),
                                         )
                                     })
@@ -173,6 +294,7 @@ fn render_video_tab(
                                         r.child(
                                             div()
                                                 .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(format_bytes(sz)),
                                         )
@@ -180,12 +302,20 @@ fn render_video_tab(
                             )
                             .child(
                                 Button::new(SharedString::from(format!("mh-dl-fmt-{idx}")))
-                                    .outline()
+                                    .when(idx == 0, |b| b.primary())
+                                    .when(idx != 0, |b| b.outline())
                                     .small()
                                     .icon(IconName::Download)
                                     .label("下载此格式")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.download_media_format_ui(u.clone(), fid.clone(), window, cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.download_media_format_ui(
+                                            u.clone(),
+                                            t.clone(),
+                                            fid.clone(),
+                                            flabel.clone(),
+                                            fext.clone(),
+                                            cx,
+                                        );
                                     })),
                             )
                     })),
@@ -313,6 +443,7 @@ fn render_torrent_search_tab(
 ) -> impl IntoElement {
     let loading = app.bt_search_loading;
     let items = app.bt_search_results.clone();
+    let last_query = app.bt_search_last_query.clone();
 
     v_flex()
         .w_full()
@@ -324,7 +455,13 @@ fn render_torrent_search_tab(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("内置 BT 公共种子搜源（类似 qBittorrent 内置搜索）"),
+                        .child("内置 BT 多源公共种子搜源（Nyaa + APIBay 聚合）"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("自动按关键词严格过滤相关性（屏蔽无关热榜干扰），支持浏览器预览详情、复制磁力与一键加入「下载任务」"),
                 )
                 .child(
                     h_flex()
@@ -343,13 +480,45 @@ fn render_torrent_search_tab(
                         ),
                 ),
         )
+        .when(!loading && items.is_empty() && !last_query.is_empty(), |el| {
+            el.child(
+                theme_glass::glass_card(dark, mat)
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("未找到与「{last_query}」严格匹配的公开 BT 种子")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("已自动屏蔽无关英文热榜结果。提示：中文番剧/国漫推荐用简体或繁体原名（如「剑来」「凡人修仙传」），影视/软件可尝试英文原名；若网络无法访问 Nyaa，请在系统设置开启代理。"),
+                    ),
+            )
+        })
         .when(!items.is_empty(), |el| {
             el.child(
                 theme_glass::glass_card(dark, mat)
                     .gap_2()
                     .children(items.into_iter().take(40).enumerate().map(|(i, item)| {
                         let mag = item.magnet.clone();
+                        let mag_copy = item.magnet.clone();
                         let title = item.title.clone();
+                        let page_url = item.page_url.clone();
+                        let short_hash: String = item.info_hash.chars().take(8).collect();
+                        let mut detail_parts = vec![
+                            format_bytes(item.size_bytes),
+                            format!("下载 {}", item.leechers),
+                        ];
+                        if !item.published_at.is_empty() {
+                            detail_parts.push(item.published_at.clone());
+                        }
+                        if !short_hash.is_empty() {
+                            detail_parts.push(format!("#{short_hash}"));
+                        }
+                        let detail_line = detail_parts.join(" · ");
                         theme_glass::glass_row(dark, mat)
                             .items_center()
                             .justify_between()
@@ -358,34 +527,99 @@ fn render_torrent_search_tab(
                                 v_flex()
                                     .min_w_0()
                                     .flex_1()
-                                    .gap_0p5()
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(item.title))
+                                    .gap_1()
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "{} · 做种 {} / 下载 {}",
-                                                format_bytes(item.size_bytes),
-                                                item.seeders,
-                                                item.leechers
-                                            )),
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(item.title),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(Tag::info().outline().child(item.source.clone()))
+                                            .when(!item.category.is_empty(), |r| {
+                                                r.child(Tag::secondary().outline().child(item.category.clone()))
+                                            })
+                                            .child(if item.seeders >= 10 {
+                                                Tag::success().child(format!("做种 {}", item.seeders))
+                                            } else if item.seeders >= 1 {
+                                                Tag::info().child(format!("做种 {}", item.seeders))
+                                            } else {
+                                                Tag::danger().outline().child("做种 0")
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(detail_line),
+                                            ),
                                     ),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("bts-dl-{i}")))
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Magnet)
-                                    .label("磁力下载")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let cfg = this.controller.config();
-                                        let mut req = DownloadRequest::new(mag.clone(), cfg.default_save_dir);
-                                        req.filename = Some(core_model::sanitize_filename(&title));
-                                        let _ = this.controller.submit_task(req);
-                                        this.snapshot = this.controller.snapshot();
-                                        this.notify_msg("已添加磁力任务至内置 Aria2", false, cx);
-                                    })),
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .when_some(page_url, |r, p_url| {
+                                        r.child(
+                                            Button::new(SharedString::from(format!("bts-prev-{i}")))
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Globe)
+                                                .label("预览")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_external_url(&p_url);
+                                                    this.notify_msg("已在浏览器打开种子详情页预览", false, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!("bts-copy-{i}")))
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    mag_copy.clone(),
+                                                ));
+                                                this.notify_msg("已复制磁力链接", false, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("bts-dl-{i}")))
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Magnet)
+                                            .label("磁力下载")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let cfg = this.controller.config();
+                                                let mut req = DownloadRequest::new(
+                                                    mag.clone(),
+                                                    cfg.default_save_dir,
+                                                );
+                                                req.filename = Some(core_model::sanitize_filename(&title));
+                                                match this.controller.submit_task(req) {
+                                                    Ok(_) => {
+                                                        this.snapshot = this.controller.snapshot();
+                                                        this.switch_page(Page::Downloads, cx);
+                                                        this.notify_msg(
+                                                            "已添加磁力任务至「下载任务」（内置 Aria2 调度）",
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        this.notify_msg(
+                                                            format!("添加磁力任务失败: {e}"),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            })),
+                                    ),
                             )
                     })),
             )

@@ -122,6 +122,7 @@ pub struct SwiftPullApp {
     pub media_tab: MediaHubTab,
     pub media_url_input: Entity<InputState>,
     pub media_probe: Option<MediaProbeResult>,
+    pub media_thumb_image: Option<Arc<Image>>,
     pub media_loading: bool,
     pub media_embed_subs: bool,
     pub sniff_url_input: Entity<InputState>,
@@ -129,6 +130,7 @@ pub struct SwiftPullApp {
     pub sniff_loading: bool,
     pub bt_search_input: Entity<InputState>,
     pub bt_search_results: Vec<TorrentSearchResult>,
+    pub bt_search_last_query: String,
     pub bt_search_loading: bool,
     pub rss_url_input: Entity<InputState>,
     pub rss_keyword_input: Entity<InputState>,
@@ -587,6 +589,7 @@ impl SwiftPullApp {
             media_tab: MediaHubTab::Video,
             media_url_input,
             media_probe: None,
+            media_thumb_image: None,
             media_loading: false,
             media_embed_subs: true,
             sniff_url_input,
@@ -594,6 +597,7 @@ impl SwiftPullApp {
             sniff_loading: false,
             bt_search_input,
             bt_search_results: Vec::new(),
+            bt_search_last_query: String::new(),
             bt_search_loading: false,
             rss_url_input,
             rss_keyword_input,
@@ -1753,6 +1757,25 @@ impl SwiftPullApp {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
     }
 
+    pub fn open_external_url(&self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", trimmed])
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+        }
+    }
+
     pub fn pause_or_resume(&mut self, id: TaskId, status: TaskStatus, cx: &mut Context<Self>) {
         let res = if status.is_active() {
             self.controller.pause_task(&id)
@@ -1991,6 +2014,7 @@ impl SwiftPullApp {
             return;
         }
         self.media_loading = true;
+        self.media_thumb_image = None;
         self.notify_msg("正在调用内置 yt-dlp 解析画质列表（首次将自动下载 yt-dlp.exe）...", false, cx);
         let ctrl = self.controller.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1999,18 +2023,45 @@ impl SwiftPullApp {
         });
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
-            let _ = this.update_in(cx, |app, _, cx| {
-                app.media_loading = false;
-                match res {
-                    Ok(Ok(probe)) => {
-                        let n = probe.formats.len();
-                        app.media_probe = Some(probe);
-                        app.notify_msg(format!("媒体解析成功（共 {n} 种可选画质/音轨）"), false, cx);
+            let thumb_job = this
+                .update_in(cx, |app, _, cx| {
+                    app.media_loading = false;
+                    match res {
+                        Ok(Ok(probe)) => {
+                            let n = probe.formats.len();
+                            let job = probe
+                                .thumbnail
+                                .clone()
+                                .map(|t| (t, probe.url.clone(), app.controller.clone()));
+                            app.media_probe = Some(probe);
+                            app.notify_msg(format!("媒体解析成功（共 {n} 种可选画质/音轨）"), false, cx);
+                            job
+                        }
+                        Ok(Err(e)) => {
+                            app.notify_msg(format!("媒体解析失败: {e}"), true, cx);
+                            None
+                        }
+                        Err(_) => None,
                     }
-                    Ok(Err(e)) => app.notify_msg(format!("媒体解析失败: {e}"), true, cx),
-                    Err(_) => {}
+                })
+                .ok()
+                .flatten();
+
+            if let Some((thumb_url, page_url, ctrl_img)) = thumb_job {
+                let (itx, irx) = tokio::sync::oneshot::channel();
+                ctrl_img.runtime().spawn(async move {
+                    let _ = itx.send(ctrl_img.fetch_media_thumbnail_async(thumb_url, page_url).await);
+                });
+                if let Ok(Ok(bytes)) = irx.await {
+                    if let Some(fmt) = detect_gpui_image_format(&bytes) {
+                        let image = Arc::new(Image::from_bytes(fmt, bytes));
+                        let _ = this.update_in(cx, |app, _, cx| {
+                            app.media_thumb_image = Some(image);
+                            cx.notify();
+                        });
+                    }
                 }
-            });
+            }
         })
         .detach();
     }
@@ -2018,27 +2069,37 @@ impl SwiftPullApp {
     pub fn download_media_format_ui(
         &mut self,
         url: String,
+        title: String,
         format_id: String,
-        window: &mut Window,
+        format_label: String,
+        ext: String,
         cx: &mut Context<Self>,
     ) {
         let embed_subs = self.media_embed_subs;
-        let save_dir = self.controller.config().default_save_dir.join("视频影音");
-        self.notify_msg("正在通过内置 yt-dlp 下载媒体文件...", false, cx);
-        let ctrl = self.controller.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        ctrl.runtime().spawn(async move {
-            let _ = tx.send(ctrl.download_media_async(url, format_id, embed_subs, save_dir).await);
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update_in(cx, |app, _, cx| match res {
-                Ok(Ok(msg)) => app.notify_msg(msg, false, cx),
-                Ok(Err(e)) => app.notify_msg(format!("媒体下载失败: {e}"), true, cx),
-                Err(_) => {}
-            });
-        })
-        .detach();
+        let cfg = self.controller.config();
+        let save_dir = if matches!(ext.to_ascii_lowercase().as_str(), "mp3" | "m4a" | "flac" | "wav") {
+            cfg.default_save_dir.join("音频音乐")
+        } else {
+            cfg.default_save_dir.join("视频影音")
+        };
+        match self.controller.submit_media_download_task(
+            url,
+            title,
+            format_id,
+            format_label,
+            ext,
+            embed_subs,
+            save_dir,
+        ) {
+            Ok(_) => {
+                self.snapshot = self.controller.snapshot();
+                self.switch_page(Page::Downloads, cx);
+                self.notify_msg("已创建媒体下载任务，正在「下载任务」中实时显示进度", false, cx);
+            }
+            Err(e) => {
+                self.notify_msg(format!("创建媒体下载任务失败: {e}"), true, cx);
+            }
+        }
     }
 
     pub fn sniff_page_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2079,8 +2140,10 @@ impl SwiftPullApp {
             return;
         }
         self.bt_search_loading = true;
-        self.notify_msg("正在检索公开 BT 索引...", false, cx);
+        self.bt_search_last_query = q.clone();
+        self.notify_msg("正在并行检索多源 BT 索引（Nyaa + APIBay）...", false, cx);
         let ctrl = self.controller.clone();
+        let q_for_msg = q.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         ctrl.runtime().spawn(async move {
             let _ = tx.send(ctrl.search_torrents_async(q).await);
@@ -2093,7 +2156,19 @@ impl SwiftPullApp {
                     Ok(Ok(list)) => {
                         let n = list.len();
                         app.bt_search_results = list;
-                        app.notify_msg(format!("搜索完成，找到 {n} 条按做种数排序的结果"), false, cx);
+                        if n > 0 {
+                            app.notify_msg(
+                                format!("搜索完成，找到 {n} 条与「{q_for_msg}」相关的 BT 资源"),
+                                false,
+                                cx,
+                            );
+                        } else {
+                            app.notify_msg(
+                                format!("未找到与「{q_for_msg}」匹配的公开 BT 种子，请尝试换关键词或英文名"),
+                                true,
+                                cx,
+                            );
+                        }
                     }
                     Ok(Err(e)) => app.notify_msg(format!("搜索失败: {e}"), true, cx),
                     Err(_) => {}
@@ -2655,5 +2730,19 @@ impl Render for SwiftPullApp {
                             ),
                     ),
             )
+    }
+}
+
+fn detect_gpui_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some(ImageFormat::Png)
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(ImageFormat::Jpeg)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageFormat::Webp)
+    } else if bytes.starts_with(b"GIF8") {
+        Some(ImageFormat::Gif)
+    } else {
+        None
     }
 }

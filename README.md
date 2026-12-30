@@ -27,11 +27,12 @@
 
 ## 下载打包版本（Releases）
 
-前往 [GitHub Releases](https://github.com/kxbqn03/SwiftPull/releases/latest) 下载开箱即用的 Windows x64 便携版压缩包（`SwiftPull-v0.3.0-windows-x64.zip` 及 `.sha256` 校验文件）：
+前往 [GitHub Releases](https://github.com/kxbqn03/SwiftPull/releases/latest) 下载开箱即用的 Windows x64 便携版压缩包（`SwiftPull-v0.3.1-windows-x64.zip` 及 `.sha256` 校验文件）：
 
 - 内置 `SwiftPull.exe`（Release 优化编译，无控制台黑框，内嵌液态玻璃图标）、`engines/aria2c.exe`、`engines/gopeed-web.exe` 与 `extensions/swiftpull-browser-ext/` 浏览器伴侣扩展。
 - 解压后双击 `SwiftPull.exe` 即可使用。
 - 内置 **GitHub Releases 在线自动更新**：启动时静默检测新版本，发现更新后可在「系统设置」页一键下载、校验 SHA-256 并自动覆盖重启。
+- **v0.3.1 媒体与 BT 体验重构**：`yt-dlp` 视频/音频下载全面接入「下载任务」列表（实时进度、网速、磁盘写入、Steam 双轨遥测图、支持暂停/续传与自动静默拉取 FFmpeg 混流）；解析结果新增 **160×90 高清封面缩略图预览**、时长/播放量/发布日期/简介、「浏览器预览」、清晰编码/帧率/码率/流类型区分；BT 公共搜源升级为 **Nyaa + APIBay 多源聚合 + 严格关键词相关性过滤**（屏蔽无关英文热榜干扰），支持预览详情页、复制磁力与一键直达「下载任务」。
 - **v0.3.0 全生态大版本**：系统托盘常驻 + 桌面液态玻璃悬浮网速胶囊、防休眠锁（WakeLock）+ 全屏游戏自动降速、过期直链无损换链续传、100+ 公共 Tracker 同步与 60s 无源提醒、HLS `.m3u8` 并发合并、HuggingFace 模型加速、内置 `yt-dlp` 全平台视频解析、网页批量资源嗅探、BT 公共搜源与 RSS 自动追更、内置 MCP Server（AI Agent 控制）、局域网手机扫码投递（Remote Drop）、Chrome/Edge 伴侣扩展、SSD 临时缓存、自动解压/Webhook/挂机关机、任务详情抽屉（BT 文件/节点/SHA-256）与数据统计仪表盘！
 - **v0.2.2 暂停竞态修复 & Steam 风格遥测**：状态切换防抖守卫彻底消除暂停/继续闪回；每条任务内置 Steam 风格三指标（网络速率 + 峰值 / 磁盘写入 / 进度）与 24 秒双轨实时图。
 - **v0.2.1 修复与增强**：全面替换同步文件/目录选择框为 GPUI 原生异步 `prompt_for_paths` 彻底消除 Windows 闪退；补全 Gopeed BT/磁力 Tracker 注入与元数据状态解析；外部引擎轮询器新增断连/任务丢失检测与重试提示。

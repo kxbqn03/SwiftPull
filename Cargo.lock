@@ -277,6 +277,7 @@ dependencies = [
  "sha2 0.10.9",
  "storage",
  "tokio",
+ "tokio-util",
  "tracing",
  "winreg 0.55.0",
  "zip",
@@ -1133,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "core-model"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1545,6 +1546,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "url",
  "winreg 0.55.0",
  "zip",
@@ -5107,6 +5109,7 @@ name = "parser"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "core-model",
  "engine-native",
  "qrcode",
@@ -6814,7 +6817,7 @@ dependencies = [
 
 [[package]]
 name = "swiftpull-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "app-service",
  "arboard",

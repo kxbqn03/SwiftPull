@@ -107,6 +107,7 @@ pub struct AppController {
     rpc_handle: Arc<RwLock<Option<RpcServerHandle>>>,
     poll_stop_tx: tokio::sync::watch::Sender<bool>,
     queue_notify: Arc<tokio::sync::Notify>,
+    media_cancels: Arc<parking_lot::Mutex<HashMap<TaskId, tokio_util::sync::CancellationToken>>>,
 }
 
 impl AppController {
@@ -265,6 +266,7 @@ impl AppController {
             rpc_handle: Arc::new(RwLock::new(None)),
             poll_stop_tx,
             queue_notify,
+            media_cancels: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         };
 
         if config.rpc_enabled {
@@ -742,6 +744,9 @@ impl AppController {
             let Some(t) = st.tasks.get_mut(task_id) else {
                 return false;
             };
+            if t.origin == core_model::SourceOrigin::MediaYtDlp {
+                return false;
+            }
             if t.auto_failover_count > 0 {
                 return false;
             }
@@ -778,6 +783,10 @@ impl AppController {
     }
 
     fn launch_task_now(&self, mut task: DownloadTask, cfg: AppConfig) {
+        if task.origin == core_model::SourceOrigin::MediaYtDlp {
+            self.spawn_media_ytdlp_worker(task, cfg);
+            return;
+        }
         if task.backend == BackendKind::Native {
             let engine = self.engine.clone();
             let _guard = self.rt.enter();
@@ -897,6 +906,14 @@ impl AppController {
         }
         let _ = self.storage.upsert_task(&task);
 
+        if task.origin == core_model::SourceOrigin::MediaYtDlp {
+            if let Some(tok) = self.media_cancels.lock().remove(id) {
+                tok.cancel();
+            }
+            self.queue_notify.notify_one();
+            self.pump_queue();
+            return Ok(());
+        }
         if task.backend == BackendKind::Native {
             let res = self.engine.pause(id);
             self.queue_notify.notify_one();
@@ -1063,6 +1080,9 @@ impl AppController {
     pub fn remove_task(&self, id: &TaskId, delete_files: bool) -> AppResult<()> {
         let task_opt = self.state.write().tasks.remove(id);
         if let Some(task) = task_opt {
+            if let Some(tok) = self.media_cancels.lock().remove(id) {
+                tok.cancel();
+            }
             if task.backend == BackendKind::Native {
                 let _ = self.engine.cancel(id, delete_files);
             } else if let Some(gid) = task.external_gid.clone() {
@@ -1939,6 +1959,9 @@ impl AppController {
     pub fn shutdown(&self) {
         os_win::set_sleep_prevention(false);
         let _ = self.poll_stop_tx.send(true);
+        for (_, tok) in self.media_cancels.lock().drain() {
+            tok.cancel();
+        }
         self.pause_all();
         self.sidecars.stop_all();
         if let Some(h) = self.rpc_handle.write().take() {
@@ -2171,6 +2194,314 @@ impl AppController {
             .clone()
             .or_else(engine_native::detect_configured_windows_proxy);
         engine_adapters::media::probe_media_with_ytdlp(&ytdlp, &url, proxy.as_deref()).await
+    }
+
+    pub async fn fetch_media_thumbnail_async(
+        &self,
+        thumb_url: String,
+        page_url: String,
+    ) -> AppResult<Vec<u8>> {
+        let cfg = self.config();
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .or_else(|| {
+                if engine_native::is_domestic_direct_host(&thumb_url) {
+                    None
+                } else {
+                    engine_native::detect_configured_windows_proxy()
+                }
+            });
+        engine_adapters::media::fetch_thumbnail_bytes(&thumb_url, Some(&page_url), proxy.as_deref())
+            .await
+    }
+
+    pub fn submit_media_download_task(
+        &self,
+        url: String,
+        title: String,
+        format_id: String,
+        format_label: String,
+        ext: String,
+        embed_subs: bool,
+        save_dir: std::path::PathBuf,
+    ) -> AppResult<TaskId> {
+        let trimmed_url = url.trim().to_string();
+        if trimmed_url.is_empty() {
+            return Err(core_model::SwiftPullError::InvalidInput(
+                "媒体链接不能为空".into(),
+            ));
+        }
+        let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        let final_ext = if clean_ext.is_empty() {
+            "mp4".to_string()
+        } else {
+            clean_ext
+        };
+        let base_name = core_model::sanitize_filename(title.trim());
+        let base_name = if base_name.is_empty() {
+            "media_video".to_string()
+        } else {
+            base_name
+        };
+        let full_filename = if base_name
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{final_ext}"))
+        {
+            base_name
+        } else {
+            format!("{base_name}.{final_ext}")
+        };
+
+        let mut req = DownloadRequest::new(trimmed_url, save_dir);
+        req.filename = Some(full_filename);
+        req.backend = BackendKind::Native;
+        req.manual_backend = true;
+        req.threads = 1;
+        req.origin = core_model::SourceOrigin::MediaYtDlp;
+        req.headers
+            .insert("x-swiftpull-ytdlp-format".into(), format_id);
+        req.headers.insert(
+            "x-swiftpull-ytdlp-subs".into(),
+            if embed_subs { "1" } else { "0" }.into(),
+        );
+
+        let task_id = new_task_id();
+        let mut task = DownloadTask::from_request(task_id.clone(), req);
+        task.category = if matches!(final_ext.as_str(), "mp3" | "m4a" | "flac" | "wav" | "opus") {
+            TaskCategory::Audio
+        } else {
+            TaskCategory::Video
+        };
+        task.route_reason = Some(format!("yt-dlp · {format_label}"));
+        task.status = TaskStatus::Queued;
+        task.error = Some("已加入下载队列，等待内置 yt-dlp 拉取...".to_string());
+        self.storage.upsert_task(&task)?;
+        {
+            let mut st = self.state.write();
+            st.tasks.insert(task.id.clone(), task);
+            st.version = st.version.wrapping_add(1);
+        }
+        self.pump_queue();
+        Ok(task_id)
+    }
+
+    fn spawn_media_ytdlp_worker(&self, mut task: DownloadTask, cfg: AppConfig) {
+        let task_id = task.id.clone();
+        let format_id = task
+            .headers
+            .get("x-swiftpull-ytdlp-format")
+            .cloned()
+            .unwrap_or_else(|| "bestvideo+bestaudio/best".to_string());
+        let embed_subs = task
+            .headers
+            .get("x-swiftpull-ytdlp-subs")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        if let Some(prev) = self.media_cancels.lock().insert(task_id.clone(), cancel.clone()) {
+            prev.cancel();
+        }
+
+        let state = self.state.clone();
+        let storage = self.storage.clone();
+        let sidecars = self.sidecars.clone();
+        let media_cancels = self.media_cancels.clone();
+        let queue_notify = self.queue_notify.clone();
+        let ctrl = self.clone();
+
+        self.rt.spawn(async move {
+            let set_stage = |msg: &str, status: TaskStatus| {
+                let mut st = state.write();
+                if let Some(t) = st.tasks.get_mut(&task_id) {
+                    if t.status == TaskStatus::Paused {
+                        return;
+                    }
+                    t.status = status;
+                    t.error = Some(msg.to_string());
+                    t.updated_at = Utc::now();
+                    st.version = st.version.wrapping_add(1);
+                }
+            };
+
+            set_stage("正在准备内置 yt-dlp 组件...", TaskStatus::Probing);
+            let ytdlp = match sidecars.ensure_ytdlp_exe(&cfg).await {
+                Ok(p) => p,
+                Err(e) => {
+                    media_cancels.lock().remove(&task_id);
+                    task.status = TaskStatus::Failed;
+                    task.speed_bps = 0;
+                    task.disk_write_bps = 0;
+                    task.error = Some(format!("内置 yt-dlp 准备失败: {e}"));
+                    task.updated_at = Utc::now();
+                    let _ = storage.upsert_task(&task);
+                    let mut st = state.write();
+                    st.tasks.insert(task_id.clone(), task);
+                    st.version = st.version.wrapping_add(1);
+                    drop(st);
+                    queue_notify.notify_one();
+                    return;
+                }
+            };
+
+            let needs_ffmpeg =
+                format_id.contains('+') || format_id == "bestaudio/best" || embed_subs;
+            let ffmpeg_dir = if let Some(dir) = sidecars.locate_ffmpeg_dir() {
+                Some(dir)
+            } else if needs_ffmpeg {
+                set_stage(
+                    "首次合并音视频/转码，正在静默拉取内置 FFmpeg（仅首次）...",
+                    TaskStatus::Probing,
+                );
+                sidecars.ensure_ffmpeg_dir(&cfg).await.ok()
+            } else {
+                None
+            };
+
+            let proxy = cfg.proxy_url.clone().or_else(|| {
+                if engine_native::is_domestic_direct_host(&task.url) {
+                    None
+                } else {
+                    engine_native::detect_configured_windows_proxy()
+                }
+            });
+
+            if cancel.is_cancelled() {
+                media_cancels.lock().remove(&task_id);
+                queue_notify.notify_one();
+                return;
+            }
+
+            set_stage("正在连接媒体源拉取音视频流...", TaskStatus::Downloading);
+            let state_cb = state.clone();
+            let tid_cb = task_id.clone();
+            let mut last_bytes: u64 = 0;
+            let mut last_tick = std::time::Instant::now();
+
+            let res = engine_adapters::media::download_media_with_ytdlp_streaming(
+                &ytdlp,
+                ffmpeg_dir.as_deref(),
+                &task.url,
+                &format_id,
+                embed_subs,
+                &task.save_dir,
+                proxy.as_deref(),
+                cancel.clone(),
+                move |prog| {
+                    let now_inst = std::time::Instant::now();
+                    let mut st = state_cb.write();
+                    let Some(t) = st.tasks.get_mut(&tid_cb) else {
+                        return;
+                    };
+                    if t.status == TaskStatus::Paused {
+                        return;
+                    }
+                    t.status = TaskStatus::Downloading;
+                    t.active_threads = 1;
+                    if let Some(fp) = prog.final_path {
+                        if let Some(fname) = fp.file_name().and_then(|n| n.to_str()) {
+                            if !fname.trim().is_empty() {
+                                t.filename = fname.to_string();
+                            }
+                        }
+                    }
+                    if prog.downloaded_bytes > 0 || prog.total_bytes.is_some() {
+                        let dt = now_inst
+                            .saturating_duration_since(last_tick)
+                            .as_secs_f64()
+                            .max(0.2);
+                        let delta = prog.downloaded_bytes.saturating_sub(last_bytes);
+                        if delta > 0 {
+                            t.disk_write_bps = (delta as f64 / dt) as u64;
+                            last_bytes = prog.downloaded_bytes;
+                            last_tick = now_inst;
+                        } else if prog.speed_bps > 0 {
+                            t.disk_write_bps = prog.speed_bps;
+                        }
+                        t.downloaded_bytes = prog.downloaded_bytes;
+                        if prog.total_bytes.is_some() {
+                            t.total_bytes = prog.total_bytes;
+                        }
+                        t.speed_bps = prog.speed_bps;
+                        t.peak_speed_bps = t.peak_speed_bps.max(prog.speed_bps);
+                        t.eta_secs = prog.eta_secs;
+                    }
+                    if let Some(msg) = prog.stage_msg {
+                        t.error = Some(msg);
+                    } else if prog.downloaded_bytes > 0 {
+                        t.error = None;
+                    }
+                    t.updated_at = Utc::now();
+                    st.version = st.version.wrapping_add(1);
+                },
+            )
+            .await;
+
+            media_cancels.lock().remove(&task_id);
+            let completed_task = {
+                let mut st = state.write();
+                let Some(t) = st.tasks.get_mut(&task_id) else {
+                    return;
+                };
+                match res {
+                    Ok(final_path) => {
+                        if let Some(fp) = final_path {
+                            if let Some(fname) = fp.file_name().and_then(|n| n.to_str()) {
+                                if !fname.trim().is_empty() {
+                                    t.filename = fname.to_string();
+                                }
+                            }
+                            if let Ok(meta) = fs::metadata(&fp) {
+                                let len = meta.len();
+                                if len > 0 {
+                                    t.total_bytes = Some(len);
+                                    t.downloaded_bytes = len;
+                                }
+                            }
+                        } else if let Some(tot) = t.total_bytes {
+                            t.downloaded_bytes = tot;
+                        }
+                        t.status = TaskStatus::Completed;
+                        t.speed_bps = 0;
+                        t.disk_write_bps = 0;
+                        t.active_threads = 0;
+                        t.eta_secs = Some(0);
+                        t.error = None;
+                        t.updated_at = Utc::now();
+                        let cloned = t.clone();
+                        let _ = storage.upsert_task(&cloned);
+                        st.version = st.version.wrapping_add(1);
+                        Some(cloned)
+                    }
+                    Err(core_model::SwiftPullError::Cancelled) => {
+                        t.status = TaskStatus::Paused;
+                        t.speed_bps = 0;
+                        t.disk_write_bps = 0;
+                        t.active_threads = 0;
+                        t.eta_secs = None;
+                        t.updated_at = Utc::now();
+                        let _ = storage.upsert_task(t);
+                        st.version = st.version.wrapping_add(1);
+                        None
+                    }
+                    Err(e) => {
+                        t.status = TaskStatus::Failed;
+                        t.speed_bps = 0;
+                        t.disk_write_bps = 0;
+                        t.active_threads = 0;
+                        t.eta_secs = None;
+                        t.error = Some(e.to_string());
+                        t.updated_at = Utc::now();
+                        let _ = storage.upsert_task(t);
+                        st.version = st.version.wrapping_add(1);
+                        None
+                    }
+                }
+            };
+            if let Some(done_task) = completed_task {
+                ctrl.trigger_post_completion_hooks(done_task);
+            }
+            queue_notify.notify_one();
+        });
     }
 
     pub async fn download_media_async(
@@ -2675,6 +3006,51 @@ mod tests {
         assert_eq!(after.url, "https://fresh.example.com/new.bin");
         assert_eq!(after.segments.len(), 1);
         assert_eq!(after.downloaded_bytes, 512_000);
+
+        ctrl.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn submit_media_download_task_creates_visible_task_in_snapshot() {
+        let dir = std::env::temp_dir().join(format!("swp_med_{}", new_task_id()));
+        let cfg_store = ConfigStore::new(dir.join("config.toml"));
+        let secrets = SecretStore::new(
+            format!("SwiftPullTestMed-{}", new_task_id()),
+            dir.join("secrets.bin"),
+        );
+        let storage = Storage::open_in_memory().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.rpc_enabled = false;
+        cfg.auto_check_updates = false;
+        cfg.max_concurrent_tasks = 1;
+
+        let ctrl = AppController::new_with_deps(storage, cfg_store, secrets, cfg).unwrap();
+        let tid = ctrl
+            .submit_media_download_task(
+                "https://www.bilibili.com/video/BV1test".into(),
+                "测试视频: 画质飞跃".into(),
+                "bestvideo+bestaudio/best".into(),
+                "最高画质 (自动合并)".into(),
+                "mp4".into(),
+                true,
+                dir.clone(),
+            )
+            .unwrap();
+        let snap = ctrl.snapshot();
+        let t = snap.tasks.iter().find(|x| x.id == tid).expect("media task must be visible in snapshot");
+        assert_eq!(t.origin, core_model::SourceOrigin::MediaYtDlp);
+        assert_eq!(t.category, TaskCategory::Video);
+        assert!(t.filename.ends_with(".mp4"));
+        assert_eq!(
+            t.headers.get("x-swiftpull-ytdlp-format").map(String::as_str),
+            Some("bestvideo+bestaudio/best")
+        );
+        ctrl.pause_task(&tid).unwrap();
+        assert_eq!(
+            ctrl.snapshot().tasks.iter().find(|x| x.id == tid).unwrap().status,
+            TaskStatus::Paused
+        );
 
         ctrl.shutdown();
         let _ = fs::remove_dir_all(dir);

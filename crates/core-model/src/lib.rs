@@ -111,6 +111,7 @@ pub enum SourceOrigin {
     BitTorrent,
     Metalink,
     FtpSftp,
+    MediaYtDlp,
 }
 
 impl SourceOrigin {
@@ -126,6 +127,7 @@ impl SourceOrigin {
             SourceOrigin::BitTorrent => "BT / 磁力",
             SourceOrigin::Metalink => "Metalink",
             SourceOrigin::FtpSftp => "FTP / SFTP",
+            SourceOrigin::MediaYtDlp => "媒体解析",
         }
     }
 }
@@ -967,6 +969,12 @@ pub struct MediaFormatItem {
     pub vcodec: String,
     pub acodec: String,
     pub note: String,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub tbr_kbps: Option<f64>,
+    #[serde(default)]
+    pub stream_kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -976,6 +984,12 @@ pub struct MediaProbeResult {
     pub uploader: Option<String>,
     pub duration_secs: Option<u64>,
     pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub upload_date: Option<String>,
+    #[serde(default)]
+    pub view_count: Option<u64>,
     pub formats: Vec<MediaFormatItem>,
 }
 
@@ -994,6 +1008,14 @@ pub struct TorrentSearchResult {
     pub seeders: u32,
     pub leechers: u32,
     pub source: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub info_hash: String,
+    #[serde(default)]
+    pub page_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1506,6 +1528,27 @@ pub fn format_eta(secs: Option<u64>) -> String {
         Some(s) if s < 60 => format!("{s}s"),
         Some(s) if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
         Some(s) => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+pub fn format_duration_hms(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn format_count_cn(n: u64) -> String {
+    if n >= 100_000_000 {
+        format!("{:.2}亿", n as f64 / 100_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}万", n as f64 / 10_000.0)
+    } else {
+        n.to_string()
     }
 }
 
