@@ -61,7 +61,7 @@ pub fn set_windows_autolaunch(enabled: bool) -> AppResult<()> {
             .map_err(|e| SwiftPullError::Io(e.to_string()))?;
         if enabled {
             let exe = std::env::current_exe().map_err(|e| SwiftPullError::Io(e.to_string()))?;
-            let val = format!("\"{}\"", exe.to_string_lossy());
+            let val = format!("\"{}\" --autostart", exe.to_string_lossy());
             key.set_value("SwiftPull", &val)
                 .map_err(|e| SwiftPullError::Io(e.to_string()))?;
         } else {

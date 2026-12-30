@@ -1,4 +1,15 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+
+static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_force_quit() {
+    FORCE_QUIT.store(true, Ordering::SeqCst);
+}
+
+pub fn is_force_quit() -> bool {
+    FORCE_QUIT.load(Ordering::SeqCst)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -34,6 +45,7 @@ mod win {
     const TPM_LEFTALIGN: u32 = 0x0000;
     const IMAGE_ICON: u32 = 1;
     const LR_DEFAULTSIZE: u32 = 0x0040;
+    const SW_HIDE: i32 = 0;
     const SW_RESTORE: i32 = 9;
     const SW_SHOW: i32 = 5;
     const HWND_TOPMOST: isize = -1;
@@ -341,6 +353,27 @@ mod win {
             }
         }
     }
+
+    pub fn hide_main_window() {
+        let title = to_wide("SwiftPull — Rust 多线程下载器");
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if hwnd != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn pin_mini_window_topmost() {
+        let title = to_wide("SwiftPull 极速下载浮窗");
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if hwnd != 0 {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            }
+        }
+    }
 }
 
 pub fn start_system_tray() -> Receiver<TrayCommand> {
@@ -355,4 +388,14 @@ pub fn start_system_tray() -> Receiver<TrayCommand> {
 pub fn restore_main_window() {
     #[cfg(target_os = "windows")]
     win::restore_main_window();
+}
+
+pub fn hide_main_window() {
+    #[cfg(target_os = "windows")]
+    win::hide_main_window();
+}
+
+pub fn pin_mini_window_topmost() {
+    #[cfg(target_os = "windows")]
+    win::pin_mini_window_topmost();
 }

@@ -1254,6 +1254,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default)]
+    pub start_minimized_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub popup_mini_on_incoming: bool,
+    #[serde(default)]
     pub auto_launch: bool,
     #[serde(default = "default_true")]
     pub prevent_sleep: bool,
@@ -1328,6 +1332,8 @@ impl Default for AppConfig {
             auto_categorize: true,
             auto_failover: true,
             minimize_to_tray: true,
+            start_minimized_to_tray: false,
+            popup_mini_on_incoming: true,
             auto_launch: false,
             prevent_sleep: true,
             clipboard_monitor: false,

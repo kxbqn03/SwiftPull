@@ -238,7 +238,10 @@ pub struct SwiftPullApp {
     pub cfg_auto_categorize: bool,
     pub cfg_auto_failover: bool,
     pub cfg_minimize_to_tray: bool,
+    pub cfg_start_minimized: bool,
+    pub cfg_popup_mini_on_incoming: bool,
     pub cfg_auto_launch: bool,
+    pub mini_widget_open: Arc<std::sync::atomic::AtomicBool>,
     pub cfg_prevent_sleep: bool,
     pub cfg_clipboard_monitor: bool,
     pub cfg_auto_game_mode: bool,
@@ -502,13 +505,17 @@ impl SwiftPullApp {
                                 .clone()
                                 .unwrap_or_else(|| "新下载任务".to_string());
                             app.switch_page(Page::Downloads, cx);
-                            app.notify_msg(
-                                format!("已接管外部/浏览器下载: {fname}"),
-                                false,
-                                cx,
-                            );
-                            crate::tray_win::restore_main_window();
-                            window.activate_window();
+                            if app.snapshot.config.popup_mini_on_incoming {
+                                app.open_mini_widget_ex(true, cx);
+                            } else {
+                                app.notify_msg(
+                                    format!("已接管外部/浏览器下载: {fname}"),
+                                    false,
+                                    cx,
+                                );
+                                crate::tray_win::restore_main_window();
+                                window.activate_window();
+                            }
                         }
                     }
                     if let Some(t) = &app.toast {
@@ -547,6 +554,7 @@ impl SwiftPullApp {
                                 app.snapshot = app.controller.snapshot();
                             }
                             TrayCommand::Quit => {
+                                crate::tray_win::mark_force_quit();
                                 app.controller.shutdown();
                                 cx.quit();
                             }
@@ -715,7 +723,10 @@ impl SwiftPullApp {
             cfg_auto_categorize: cfg.auto_categorize,
             cfg_auto_failover: cfg.auto_failover,
             cfg_minimize_to_tray: cfg.minimize_to_tray,
+            cfg_start_minimized: cfg.start_minimized_to_tray,
+            cfg_popup_mini_on_incoming: cfg.popup_mini_on_incoming,
             cfg_auto_launch: cfg.auto_launch,
+            mini_widget_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cfg_prevent_sleep: cfg.prevent_sleep,
             cfg_clipboard_monitor: cfg.clipboard_monitor,
             cfg_auto_game_mode: cfg.auto_game_mode,
@@ -1213,6 +1224,8 @@ impl SwiftPullApp {
         cfg.auto_categorize = self.cfg_auto_categorize;
         cfg.auto_failover = self.cfg_auto_failover;
         cfg.minimize_to_tray = self.cfg_minimize_to_tray;
+        cfg.start_minimized_to_tray = self.cfg_start_minimized;
+        cfg.popup_mini_on_incoming = self.cfg_popup_mini_on_incoming;
         cfg.auto_launch = self.cfg_auto_launch;
         cfg.prevent_sleep = self.cfg_prevent_sleep;
         cfg.clipboard_monitor = self.cfg_clipboard_monitor;
@@ -1849,20 +1862,45 @@ impl SwiftPullApp {
     }
 
     pub fn open_mini_widget(&mut self, cx: &mut Context<Self>) {
+        self.open_mini_widget_ex(false, cx);
+        self.notify_msg("已弹出右上角可拖动液态玻璃悬浮窗", false, cx);
+    }
+
+    pub fn open_mini_widget_ex(&mut self, auto_hide_on_idle: bool, cx: &mut Context<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.mini_widget_open.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let ctrl = self.controller.clone();
-        let bounds = Bounds::new(point(px(40.), px(40.)), size(px(280.), px(64.)));
+        let flag = self.mini_widget_open.clone();
+        let win_w = px(336.);
+        let win_h = px(118.);
+        let (x, y) = cx
+            .primary_display()
+            .map(|d| {
+                let b = d.bounds();
+                ((b.right() - win_w - px(20.)).max(px(16.)), b.top() + px(24.))
+            })
+            .unwrap_or((px(1200.), px(24.)));
+        let bounds = Bounds::new(point(x, y), size(win_w, win_h));
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             kind: WindowKind::PopUp,
+            focus: false,
             titlebar: None,
             window_background: WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
-        gpui_kit::open_window(opts, cx, move |_window, cx| {
-            cx.new(|cx| MiniWidgetView::new(ctrl.clone(), cx))
+        let flag_err = self.mini_widget_open.clone();
+        let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| MiniWidgetView::new(ctrl.clone(), flag.clone(), auto_hide_on_idle, window, cx))
+        });
+        cx.spawn(async move |_, _| {
+            if task.await.is_err() {
+                flag_err.store(false, Ordering::SeqCst);
+            }
         })
-        .detach_and_log_err(cx);
-        self.notify_msg("已弹出桌面液态玻璃悬浮网速胶囊（可拖放种子文件）", false, cx);
+        .detach();
     }
 
     pub fn locate_browser_extension_dir(&self) -> Option<PathBuf> {

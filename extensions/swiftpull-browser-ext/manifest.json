@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "SwiftPull 浏览器伴侣",
-  "version": "0.3.5",
-  "description": "自动接管浏览器大文件下载并在网页右上角弹出液态玻璃实时提示、自动唤起 SwiftPull；支持一键下载 B站/抖音/YouTube 视频音频与右键菜单",
-  "permissions": ["downloads", "cookies", "storage", "notifications", "tabs", "contextMenus", "scripting"],
+  "version": "0.3.6",
+  "description": "无打扰自动接管浏览器下载并由桌面端右上角可拖动小窗展示进度；支持一键下载 B站/抖音/YouTube 视频音频与右键菜单",
+  "permissions": ["downloads", "cookies", "storage", "tabs", "contextMenus"],
   "host_permissions": ["<all_urls>", "http://127.0.0.1/*"],
   "icons": {
     "128": "icon-128.png"

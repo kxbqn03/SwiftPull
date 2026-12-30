@@ -220,6 +220,74 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                         ),
                 ),
         )
+        // Startup, Background Tray & Top-Right Mini Download Popup
+        .child(
+            theme_glass::glass_card(dark, mat)
+                .gap_2p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("开机自启、默认挂后台与右上角下载浮窗"),
+                        )
+                        .child(
+                            Button::new("cfg-preview-mini")
+                                .outline()
+                                .small()
+                                .icon(IconName::Maximize)
+                                .label("预览右上角小窗 (5s自动消失)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_mini_widget_ex(true, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            Switch::new("cfg-autolaunch-top")
+                                .label("开机自动启动 SwiftPull（写入 Windows 启动项，开机静默挂后台）")
+                                .checked(app.cfg_auto_launch)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_auto_launch = *v;
+                                    this.save_general_settings(cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-start-minimized")
+                                .label("启动时默认静默挂后台（直接隐藏至系统托盘，不弹出大窗口）")
+                                .checked(app.cfg_start_minimized)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_start_minimized = *v;
+                                    this.save_general_settings(cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-tray-top")
+                                .label("关闭窗口最小化到托盘（保持后台常驻接管浏览器下载）")
+                                .checked(app.cfg_minimize_to_tray)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_minimize_to_tray = *v;
+                                    this.save_general_settings(cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-popup-mini")
+                                .label("浏览器点下载时弹出右上角可拖动小窗（不弹主窗，下载完成或队列清空 5 秒后自动消失）")
+                                .checked(app.cfg_popup_mini_on_incoming)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_popup_mini_on_incoming = *v;
+                                    this.save_general_settings(cx);
+                                })),
+                        ),
+                ),
+        )
         // Appearance & Liquid Glass Material
         .child(
             theme_glass::glass_card(dark, mat)
@@ -413,24 +481,6 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                     h_flex()
                         .gap_4()
                         .flex_wrap()
-                        .child(
-                            Switch::new("cfg-tray")
-                                .label("托盘常驻")
-                                .checked(app.cfg_minimize_to_tray)
-                                .on_change(cx.listener(|this, v, _, cx| {
-                                    this.cfg_minimize_to_tray = *v;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Switch::new("cfg-autolaunch")
-                                .label("开机自启")
-                                .checked(app.cfg_auto_launch)
-                                .on_change(cx.listener(|this, v, _, cx| {
-                                    this.cfg_auto_launch = *v;
-                                    cx.notify();
-                                })),
-                        )
                         .child(
                             Switch::new("cfg-wakelock")
                                 .label("下载防休眠 (WakeLock)")
