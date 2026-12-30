@@ -84,6 +84,7 @@ pub struct SwiftPullApp {
     pub toast: Option<Toast>,
     pub dark_mode: bool,
     pub glass_material: GlassMaterial,
+    pub brand_icon: Arc<Image>,
     pub page_anim_seq: u64,
     pub toast_anim_seq: u64,
 
@@ -346,6 +347,11 @@ impl SwiftPullApp {
             _ => Page::Downloads,
         };
 
+        let brand_icon = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/icon-128.png").to_vec(),
+        ));
+
         Self {
             controller,
             snapshot,
@@ -355,6 +361,7 @@ impl SwiftPullApp {
             toast: None,
             dark_mode: cfg.dark_mode,
             glass_material: cfg.glass_material,
+            brand_icon,
             page_anim_seq: 0,
             toast_anim_seq: 0,
             search_input,
@@ -1500,16 +1507,14 @@ impl Render for SwiftPullApp {
                                     .items_center()
                                     .child(
                                         div()
-                                            .p_2()
                                             .rounded_xl()
-                                            .bg(linear_gradient(
-                                                135.0,
-                                                linear_color_stop(tokens.accent_start, 0.0),
-                                                linear_color_stop(tokens.accent_end, 1.0),
-                                            ))
-                                            .text_color(rgb(0xffffff))
+                                            .overflow_hidden()
                                             .shadow(tokens.glow_shadow)
-                                            .child(IconName::Zap),
+                                            .child(
+                                                img(self.brand_icon.clone())
+                                                    .w(px(36.))
+                                                    .h(px(36.)),
+                                            ),
                                     )
                                     .child(
                                         v_flex()

@@ -1,9 +1,15 @@
-# SwiftPull
+<p align="center">
+  <img src="docs/icon.png" width="96" height="96" alt="SwiftPull Logo" />
+</p>
 
-![Rust](https://img.shields.io/badge/Rust-1.101+-DEA584?logo=rust&logoColor=white)
-![UI](https://img.shields.io/badge/UI-GPUI_0.3_Liquid_Glass-38BDF8)
-![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-22C55E)
+<h1 align="center">SwiftPull</h1>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-1.101+-DEA584?logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/UI-GPUI_0.3_Liquid_Glass-38BDF8" alt="UI" />
+  <img src="https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white" alt="Platform" />
+  <img src="https://img.shields.io/badge/License-MIT-22C55E" alt="License" />
+</p>
 
 纯 Rust 编写的 **Apple 液态玻璃（Liquid Glass）** 多线程下载器与网盘直链统一调度客户端（UI 与核心逻辑 100% Rust，零 JS / 零 HTML / 零 WebView）。
 
