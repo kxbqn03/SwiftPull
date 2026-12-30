@@ -1,8 +1,10 @@
+pub mod updater;
+
 use chrono::Utc;
 use core_model::{
     AppConfig, AppResult, BackendHealth, BackendKind, DownloadRequest, DownloadTask,
     IncomingPushLog, ManagedEngineStatus, NetdiskEntry, ResolvedFile, ShareFileItem,
-    ShareParseResult, ShareProvider, TaskId, TaskStatus, new_task_id,
+    ShareParseResult, ShareProvider, TaskId, TaskStatus, UpdateState, new_task_id,
 };
 use engine_adapters::{
     Aria2Adapter, GopeedAdapter, ManagedEngineKind, SidecarManager, check_all_health,
@@ -29,6 +31,7 @@ pub struct AppSnapshot {
     pub rpc_online: bool,
     pub rpc_addr: String,
     pub rpc_error: Option<String>,
+    pub update_state: UpdateState,
     pub config: AppConfig,
     pub version: u64,
 }
@@ -56,6 +59,7 @@ struct ControllerState {
     rpc_online: bool,
     rpc_addr: String,
     rpc_error: Option<String>,
+    update_state: UpdateState,
     version: u64,
 }
 
@@ -156,6 +160,7 @@ impl AppController {
             rpc_online: false,
             rpc_addr: format!("{}:{}", config.rpc_host, config.rpc_port),
             rpc_error: None,
+            update_state: UpdateState::Idle,
             version: 1,
         }));
 
@@ -196,6 +201,16 @@ impl AppController {
         controller.auto_start_installed_sidecars();
         controller.start_external_progress_poller(poll_stop_rx);
         controller.refresh_health_async();
+        if config.auto_check_updates
+            && config.rpc_enabled
+            && std::env::var("SWIFTPULL_DISABLE_UPDATE_CHECK").is_err()
+        {
+            let ctrl_upd = controller.clone();
+            controller.rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                ctrl_upd.check_updates_async(true).await;
+            });
+        }
 
         Ok(controller)
     }
@@ -216,6 +231,7 @@ impl AppController {
             rpc_online: st.rpc_online,
             rpc_addr: st.rpc_addr.clone(),
             rpc_error: st.rpc_error.clone(),
+            update_state: st.update_state.clone(),
             config: st.config.clone(),
             version: st.version,
         }
@@ -529,22 +545,24 @@ impl AppController {
                     }
                 }
             }
-            if let Some(gid) = task.external_gid.clone() {
-                let res = match task.backend {
-                    BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2.clone()).unpause(&gid).await,
-                    BackendKind::Motrix => Aria2Adapter::motrix(cfg.motrix.clone()).unpause(&gid).await,
-                    BackendKind::Gopeed => GopeedAdapter::new(cfg.gopeed.clone()).unpause(&gid).await,
-                    _ => Err(core_model::SwiftPullError::InvalidInput("manual".into())),
-                };
-                if res.is_ok() {
-                    task.status = TaskStatus::Downloading;
-                    task.error = None;
-                    task.updated_at = Utc::now();
-                    let _ = storage.upsert_task(&task);
-                    let mut st = state.write();
-                    st.tasks.insert(task.id.clone(), task);
-                    st.version = st.version.wrapping_add(1);
-                    return;
+            if task.status != TaskStatus::Failed {
+                if let Some(gid) = task.external_gid.clone() {
+                    let res = match task.backend {
+                        BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2.clone()).unpause(&gid).await,
+                        BackendKind::Motrix => Aria2Adapter::motrix(cfg.motrix.clone()).unpause(&gid).await,
+                        BackendKind::Gopeed => GopeedAdapter::new(cfg.gopeed.clone()).unpause(&gid).await,
+                        _ => Err(core_model::SwiftPullError::InvalidInput("manual".into())),
+                    };
+                    if res.is_ok() {
+                        task.status = TaskStatus::Downloading;
+                        task.error = None;
+                        task.updated_at = Utc::now();
+                        let _ = storage.upsert_task(&task);
+                        let mut st = state.write();
+                        st.tasks.insert(task.id.clone(), task);
+                        st.version = st.version.wrapping_add(1);
+                        return;
+                    }
                 }
             }
             match dispatch_external(&cfg, &req).await {
@@ -579,6 +597,23 @@ impl AppController {
         if let Some(task) = task_opt {
             if task.backend == BackendKind::Native {
                 let _ = self.engine.cancel(id, delete_files);
+            } else if let Some(gid) = task.external_gid.clone() {
+                let cfg = self.config();
+                let backend = task.backend;
+                self.rt.spawn(async move {
+                    match backend {
+                        BackendKind::Aria2 => {
+                            Aria2Adapter::aria2(cfg.aria2).force_remove_and_purge(&gid).await;
+                        }
+                        BackendKind::Motrix => {
+                            Aria2Adapter::motrix(cfg.motrix).force_remove_and_purge(&gid).await;
+                        }
+                        BackendKind::Gopeed => {
+                            let _ = GopeedAdapter::new(cfg.gopeed).remove(&gid).await;
+                        }
+                        _ => {}
+                    }
+                });
             }
             if delete_files {
                 let _ = fs::remove_file(task.part_path());
@@ -1062,9 +1097,15 @@ impl AppController {
                             };
                             if prog.status == TaskStatus::Failed {
                                 t.error = prog.error;
+                            } else if prog.is_metadata {
+                                t.error = Some(format!(
+                                    "正在连接 DHT / Tracker 获取磁力元数据（连接 {} / 做种 {}）...",
+                                    prog.active_threads, prog.num_seeders
+                                ));
                             } else if t.error.as_deref().is_some_and(|e| {
                                 e.starts_with("已推送到 ")
                                     || e.starts_with("已获取 BT 元数据")
+                                    || e.starts_with("正在连接 DHT")
                             }) {
                                 t.error = None;
                             }
@@ -1082,6 +1123,103 @@ impl AppController {
                 }
             }
         });
+    }
+
+    pub async fn check_updates_async(&self, silent: bool) {
+        if !silent {
+            let mut st = self.state.write();
+            st.update_state = UpdateState::Checking;
+            st.version = st.version.wrapping_add(1);
+        }
+        let cfg = self.config();
+        let next_state = match updater::check_for_updates(&cfg).await {
+            Ok(Some(info)) => UpdateState::Available(info),
+            Ok(None) => {
+                if silent {
+                    UpdateState::Idle
+                } else {
+                    UpdateState::UpToDate {
+                        current_version: core_model::APP_VERSION.to_string(),
+                    }
+                }
+            }
+            Err(e) => {
+                if silent {
+                    tracing::debug!("silent update check failed: {e}");
+                    UpdateState::Idle
+                } else {
+                    UpdateState::Error(e.to_string())
+                }
+            }
+        };
+        let mut st = self.state.write();
+        st.update_state = next_state;
+        st.version = st.version.wrapping_add(1);
+    }
+
+    pub async fn download_and_apply_update_async(&self) -> AppResult<()> {
+        let info = match self.state.read().update_state.clone() {
+            UpdateState::Available(info) => info,
+            _ => {
+                return Err(core_model::SwiftPullError::InvalidInput(
+                    "当前没有可应用的更新".to_string(),
+                ));
+            }
+        };
+        let cfg = self.config();
+        let version = info.version.clone();
+        {
+            let mut st = self.state.write();
+            st.update_state = UpdateState::Downloading {
+                version: version.clone(),
+                downloaded_bytes: 0,
+                total_bytes: info.asset_size,
+            };
+            st.version = st.version.wrapping_add(1);
+        }
+        let state_cb = self.state.clone();
+        let ver_cb = version.clone();
+        let last_emit = std::sync::atomic::AtomicU64::new(0);
+        let stage_res = updater::download_and_stage_update(&info, &cfg, move |dl, total| {
+            let prev = last_emit.load(std::sync::atomic::Ordering::Relaxed);
+            if dl.saturating_sub(prev) >= 256 * 1024 || total.is_some_and(|t| dl >= t) {
+                last_emit.store(dl, std::sync::atomic::Ordering::Relaxed);
+                let mut st = state_cb.write();
+                st.update_state = UpdateState::Downloading {
+                    version: ver_cb.clone(),
+                    downloaded_bytes: dl,
+                    total_bytes: total,
+                };
+                st.version = st.version.wrapping_add(1);
+            }
+        })
+        .await;
+
+        let staged_dir = match stage_res {
+            Ok(p) => p,
+            Err(e) => {
+                let mut st = self.state.write();
+                st.update_state = UpdateState::Error(e.to_string());
+                st.version = st.version.wrapping_add(1);
+                return Err(e);
+            }
+        };
+
+        {
+            let mut st = self.state.write();
+            st.update_state = UpdateState::Applying {
+                version: version.clone(),
+            };
+            st.version = st.version.wrapping_add(1);
+        }
+        if let Err(e) = updater::spawn_windows_self_updater(&staged_dir) {
+            let mut st = self.state.write();
+            st.update_state = UpdateState::Error(e.to_string());
+            st.version = st.version.wrapping_add(1);
+            return Err(e);
+        }
+        self.shutdown();
+        std::process::exit(0);
     }
 
     pub fn shutdown(&self) {

@@ -15,6 +15,21 @@ pub const ARIA2_WIN64_ZIP_URL: &str =
 pub const GOPEED_WEB_WIN64_ZIP_URL: &str =
     "https://github.com/GopeedLab/gopeed/releases/download/v2.0.0/gopeed-web-v2.0.0-windows-amd64.zip";
 
+pub const DEFAULT_BT_TRACKERS: &str = concat!(
+    "http://tracker.opentrackr.org:1337/announce,",
+    "udp://tracker.opentrackr.org:1337/announce,",
+    "http://tracker.mywaifu.best:6969/announce,",
+    "udp://open.stealth.si:80/announce,",
+    "udp://tracker.torrent.eu.org:451/announce,",
+    "udp://exodus.desync.com:6969/announce,",
+    "udp://open.demonii.com:1337/announce,",
+    "udp://tracker.moeking.me:6969/announce,",
+    "udp://explodie.org:6969/announce,",
+    "http://tracker.openbittorrent.com:80/announce,",
+    "http://t.nyaatracker.com:80/announce,",
+    "https://tracker.moeblog.cn:443/announce"
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ManagedEngineKind {
     Aria2,
@@ -321,6 +336,8 @@ impl SidecarManager {
                 if !cfg.default_save_dir.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(&cfg.default_save_dir);
                 }
+                let _ = fs::create_dir_all(&self.inner.engines_dir);
+                let dht_file = self.inner.engines_dir.join("dht.dat");
                 cmd.arg("--enable-rpc=true")
                     .arg("--rpc-listen-all=false")
                     .arg(format!("--rpc-listen-port={port}"))
@@ -330,13 +347,17 @@ impl SidecarManager {
                     .arg("--split=64")
                     .arg("--min-split-size=1M")
                     .arg("--enable-dht=true")
+                    .arg("--dht-entry-point=dht.transmissionbt.com:6881")
+                    .arg(format!("--dht-file-path={}", dht_file.to_string_lossy()))
                     .arg("--bt-enable-lpd=true")
                     .arg("--enable-peer-exchange=true")
+                    .arg("--bt-save-metadata=true")
+                    .arg("--bt-load-saved-metadata=true")
                     .arg("--follow-torrent=true")
                     .arg("--follow-metalink=true")
                     .arg("--seed-time=0")
                     .arg("--bt-max-peers=64")
-                    .arg("--bt-tracker=udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,https://tracker.tamersunion.org:443/announce")
+                    .arg(format!("--bt-tracker={DEFAULT_BT_TRACKERS}"))
                     .arg(format!(
                         "--dir={}",
                         cfg.default_save_dir.to_string_lossy()

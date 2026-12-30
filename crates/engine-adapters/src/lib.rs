@@ -5,8 +5,8 @@ use base64::Engine as _;
 use chrono::Utc;
 use core_model::{
     AppConfig, AppResult, BackendHealth, BackendKind, DownloadRequest, GopeedEndpointConfig,
-    IdmConfig, RpcEndpointConfig, SwiftPullError, TaskStatus, is_magnet_url, is_metalink_target,
-    is_torrent_target,
+    IdmConfig, RpcEndpointConfig, SwiftPullError, TaskStatus, extract_magnet_info_hash,
+    is_magnet_url, is_metalink_target, is_torrent_target,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -32,6 +32,8 @@ pub struct ExternalTaskProgress {
     pub error: Option<String>,
     pub followed_by: Option<String>,
     pub bittorrent_name: Option<String>,
+    pub is_metadata: bool,
+    pub num_seeders: u32,
 }
 
 fn http_client() -> AppResult<Client> {
@@ -177,17 +179,48 @@ impl Aria2Adapter {
             opts.insert("all-proxy".to_string(), Value::String(proxy.to_string()));
         }
 
+        if is_magnet_url(&req.url) {
+            if let Some(info_hash) = extract_magnet_info_hash(&req.url) {
+                self.purge_matching_info_hash(&info_hash).await;
+            }
+            opts.insert(
+                "bt-tracker".to_string(),
+                Value::String(sidecar::DEFAULT_BT_TRACKERS.to_string()),
+            );
+        }
+
         let res = if let Some(local_path) = resolve_local_file_path(&req.url) {
             if is_torrent_target(&req.url) {
                 let raw = fs::read(&local_path).map_err(|e| {
                     SwiftPullError::Io(format!("读取种子文件失败 ({}): {e}", local_path.display()))
                 })?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
-                self.call_rpc(
-                    "aria2.addTorrent",
-                    vec![Value::String(b64), json!([]), Value::Object(opts)],
-                )
-                .await?
+                let first_try = self
+                    .call_rpc(
+                        "aria2.addTorrent",
+                        vec![Value::String(b64.clone()), json!([]), Value::Object(opts.clone())],
+                    )
+                    .await;
+                match first_try {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.to_ascii_lowercase().contains("already registered") {
+                            if let Some(hash) = extract_40_hex_hash(&msg) {
+                                self.purge_matching_info_hash(&hash).await;
+                                self.call_rpc(
+                                    "aria2.addTorrent",
+                                    vec![Value::String(b64), json!([]), Value::Object(opts)],
+                                )
+                                .await?
+                            } else {
+                                return Err(e);
+                            }
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
             } else if is_metalink_target(&req.url) {
                 let raw = fs::read(&local_path).map_err(|e| {
                     SwiftPullError::Io(format!(
@@ -257,6 +290,45 @@ impl Aria2Adapter {
     pub async fn remove(&self, gid: &str) -> AppResult<()> {
         let _ = self.call_rpc("aria2.remove", vec![json!(gid)]).await?;
         Ok(())
+    }
+
+    pub async fn force_remove_and_purge(&self, gid: &str) {
+        let _ = self.call_rpc("aria2.forceRemove", vec![json!(gid)]).await;
+        let _ = self
+            .call_rpc("aria2.removeDownloadResult", vec![json!(gid)])
+            .await;
+    }
+
+    pub async fn purge_matching_info_hash(&self, info_hash: &str) {
+        let target = info_hash.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return;
+        }
+        let keys = json!(["gid", "infoHash"]);
+        let mut gids_to_purge = Vec::new();
+        let queries = [
+            ("aria2.tellActive", vec![keys.clone()]),
+            ("aria2.tellWaiting", vec![json!(0), json!(100), keys.clone()]),
+            ("aria2.tellStopped", vec![json!(0), json!(100), keys]),
+        ];
+        for (method, params) in queries {
+            if let Ok(Value::Array(items)) = self.call_rpc(method, params).await {
+                for item in items {
+                    let matched = item
+                        .get("infoHash")
+                        .and_then(Value::as_str)
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&target));
+                    if matched {
+                        if let Some(gid) = item.get("gid").and_then(Value::as_str) {
+                            gids_to_purge.push(gid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for gid in gids_to_purge {
+            self.force_remove_and_purge(&gid).await;
+        }
     }
 }
 
@@ -447,6 +519,8 @@ impl GopeedAdapter {
             error,
             followed_by: None,
             bittorrent_name: None,
+            is_metadata: false,
+            num_seeders: 0,
         })
     }
 
@@ -674,6 +748,15 @@ pub fn resolve_local_file_path(raw: &str) -> Option<PathBuf> {
     None
 }
 
+fn extract_40_hex_hash(text: &str) -> Option<String> {
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() == 40 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(tok.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 fn parse_u64_field(val: &Value, key: &str) -> u64 {
     val.get(key)
         .and_then(|v| {
@@ -717,6 +800,13 @@ pub fn parse_aria2_status(val: &Value) -> ExternalTaskProgress {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned);
+    let first_file_is_metadata = val
+        .pointer("/files/0/path")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p.starts_with("[METADATA]"));
+    let is_metadata =
+        first_file_is_metadata || (val.get("bittorrent").is_some() && total_bytes.is_none());
+    let num_seeders = parse_u64_field(val, "numSeeders").min(u32::MAX as u64) as u32;
     ExternalTaskProgress {
         status,
         total_bytes,
@@ -726,6 +816,8 @@ pub fn parse_aria2_status(val: &Value) -> ExternalTaskProgress {
         error,
         followed_by,
         bittorrent_name,
+        is_metadata,
+        num_seeders,
     }
 }
 
@@ -977,5 +1069,97 @@ mod tests {
         assert_eq!(p.bittorrent_name.as_deref(), Some("Ubuntu-24.04.iso"));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn aria2_magnet_deduplicates_existing_info_hash_and_parses_metadata_state() {
+        let methods = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let m_clone = methods.clone();
+        let target_hash = "d05fede5d825a395be3d4fa5ad27d4e5d9dd2a8d";
+        let app = Router::new().route(
+            "/jsonrpc",
+            post(move |Json(body): Json<Value>| {
+                let cap = m_clone.clone();
+                async move {
+                    let method = body
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    cap.lock()
+                        .push((method.clone(), body.get("params").cloned().unwrap_or(Value::Null)));
+                    match method.as_str() {
+                        "aria2.tellActive" => Json(json!({
+                            "id": "1",
+                            "jsonrpc": "2.0",
+                            "result": [{ "gid": "stale-gid-1", "infoHash": target_hash }]
+                        })),
+                        "aria2.tellWaiting" => Json(json!({
+                            "id": "1",
+                            "jsonrpc": "2.0",
+                            "result": []
+                        })),
+                        "aria2.tellStopped" => Json(json!({
+                            "id": "1",
+                            "jsonrpc": "2.0",
+                            "result": [{ "gid": "stale-gid-2", "infoHash": target_hash }]
+                        })),
+                        "aria2.forceRemove" | "aria2.removeDownloadResult" => {
+                            Json(json!({ "id": "1", "jsonrpc": "2.0", "result": "OK" }))
+                        }
+                        "aria2.addUri" => {
+                            Json(json!({ "id": "1", "jsonrpc": "2.0", "result": "fresh-gid-9" }))
+                        }
+                        _ => Json(json!({ "id": "1", "jsonrpc": "2.0", "result": null })),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = Aria2Adapter::aria2(RpcEndpointConfig {
+            url: format!("http://{addr}/jsonrpc"),
+            secret: String::new(),
+            enabled: true,
+            auto_start_managed: true,
+        });
+        let req = DownloadRequest::new(
+            format!("magnet:?xt=urn:btih:{target_hash}"),
+            PathBuf::from("D:\\DL"),
+        );
+        let res = adapter.dispatch(&req).await.unwrap();
+        assert_eq!(res.external_gid, "fresh-gid-9");
+
+        let recorded = methods.lock().clone();
+        assert!(recorded
+            .iter()
+            .any(|(m, p)| m == "aria2.forceRemove" && p[0] == "stale-gid-1"));
+        assert!(recorded
+            .iter()
+            .any(|(m, p)| m == "aria2.removeDownloadResult" && p[0] == "stale-gid-2"));
+        let add_call = recorded.iter().find(|(m, _)| m == "aria2.addUri").unwrap();
+        assert!(add_call.1[1]["bt-tracker"]
+            .as_str()
+            .unwrap()
+            .contains("tracker.opentrackr.org"));
+
+        let meta_active = json!({
+            "status": "active",
+            "totalLength": "0",
+            "completedLength": "0",
+            "downloadSpeed": "0",
+            "connections": "3",
+            "numSeeders": "2",
+            "bittorrent": {},
+            "files": [{ "path": format!("[METADATA]{target_hash}") }]
+        });
+        let prog = parse_aria2_status(&meta_active);
+        assert!(prog.is_metadata);
+        assert_eq!(prog.active_threads, 3);
+        assert_eq!(prog.num_seeders, 2);
     }
 }

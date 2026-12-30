@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 pub type TaskId = String;
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_THREADS: u8 = 128;
 
 pub fn new_task_id() -> TaskId {
@@ -132,6 +133,54 @@ impl SourceOrigin {
 pub fn is_magnet_url(input: &str) -> bool {
     let t = input.trim().to_ascii_lowercase();
     t.starts_with("magnet:?") || t.starts_with("magnet:")
+}
+
+/// Extracts a 40-char lowercase hex BitTorrent InfoHash from a `magnet:` URI.
+/// Supports both 40-char hex and 32-char Base32 (`RFC 4648`) `urn:btih:` encodings.
+pub fn extract_magnet_info_hash(magnet: &str) -> Option<String> {
+    let lower = magnet.trim().to_ascii_lowercase();
+    let idx = lower.find("urn:btih:")?;
+    let rest = &lower[idx + "urn:btih:".len()..];
+    let token = rest
+        .split(['&', '#', ' ', '\t', '\r', '\n'])
+        .next()?
+        .trim();
+    if token.len() == 40 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(token.to_string());
+    }
+    if token.len() == 32 {
+        let bytes = decode_base32_nopad(token)?;
+        if bytes.len() == 20 {
+            let mut hex = String::with_capacity(40);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            return Some(hex);
+        }
+    }
+    None
+}
+
+fn decode_base32_nopad(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 5) / 8);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for ch in input.bytes() {
+        let val: u8 = match ch {
+            b'a'..=b'z' => ch - b'a',
+            b'A'..=b'Z' => ch - b'A',
+            b'2'..=b'7' => ch - b'2' + 26,
+            _ => return None,
+        };
+        buf = (buf << 5) | (val as u32);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 pub fn is_torrent_target(input: &str) -> bool {
@@ -508,6 +557,8 @@ pub struct AppConfig {
     pub dark_mode: bool,
     #[serde(default)]
     pub glass_material: GlassMaterial,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default = "default_github_mirrors")]
     pub github_mirrors: Vec<String>,
     pub aria2: RpcEndpointConfig,
@@ -538,6 +589,7 @@ impl Default for AppConfig {
             rpc_enabled: true,
             dark_mode: true,
             glass_material: GlassMaterial::LiquidGlass,
+            auto_check_updates: true,
             github_mirrors: default_github_mirrors(),
             aria2: RpcEndpointConfig {
                 url: "http://127.0.0.1:6800/jsonrpc".to_string(),
@@ -676,6 +728,39 @@ pub struct ManagedEngineStatus {
     pub binary_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub release_url: String,
+    pub notes: String,
+    pub published_at: Option<String>,
+    pub asset_name: String,
+    pub download_url: String,
+    pub asset_size: Option<u64>,
+    pub sha256_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        current_version: String,
+    },
+    Available(UpdateInfo),
+    Downloading {
+        version: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Applying {
+        version: String,
+    },
+    Error(String),
+}
+
 #[derive(Debug, Clone, Error)]
 pub enum SwiftPullError {
     #[error("invalid input: {0}")]
@@ -787,5 +872,21 @@ mod tests {
         assert_eq!(GlassMaterial::LiquidGlass.next(), GlassMaterial::Mica);
         assert_eq!(GlassMaterial::Mica.next(), GlassMaterial::Opaque);
         assert_eq!(GlassMaterial::Opaque.next(), GlassMaterial::LiquidGlass);
+    }
+
+    #[test]
+    fn extracts_magnet_info_hash_hex_and_base32() {
+        let hex_mag = "magnet:?xt=urn:btih:D05FEDE5D825A395BE3D4FA5AD27D4E5D9DD2A8D&dn=Test";
+        assert_eq!(
+            extract_magnet_info_hash(hex_mag).as_deref(),
+            Some("d05fede5d825a395be3d4fa5ad27d4e5d9dd2a8d")
+        );
+        // Base32 encoding of "0123456789abcdef0123456789abcdef01234567" (20 bytes)
+        let b32_mag = "magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU";
+        assert_eq!(
+            extract_magnet_info_hash(b32_mag).as_deref(),
+            Some("0102030405060708090a0b0c0d0e0f1011121314")
+        );
+        assert_eq!(extract_magnet_info_hash("https://example.com/a.zip"), None);
     }
 }

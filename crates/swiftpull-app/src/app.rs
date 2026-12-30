@@ -155,6 +155,7 @@ pub struct SwiftPullApp {
     pub cfg_rpc_secret_input: Entity<InputState>,
     pub cfg_github_mirrors_input: Entity<InputState>,
     pub cfg_rpc_enabled: bool,
+    pub cfg_auto_update: bool,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -422,6 +423,7 @@ impl SwiftPullApp {
             cfg_rpc_secret_input,
             cfg_github_mirrors_input,
             cfg_rpc_enabled: cfg.rpc_enabled,
+            cfg_auto_update: cfg.auto_check_updates,
             _subscriptions: vec![search_sub],
         }
     }
@@ -869,6 +871,7 @@ impl SwiftPullApp {
         }
         cfg.rpc_secret = self.cfg_rpc_secret_input.read(cx).value().to_string().trim().to_string();
         cfg.rpc_enabled = self.cfg_rpc_enabled;
+        cfg.auto_check_updates = self.cfg_auto_update;
         cfg.dark_mode = self.dark_mode;
         let mirrors_raw = self.cfg_github_mirrors_input.read(cx).value().to_string();
         cfg.github_mirrors = mirrors_raw
@@ -881,6 +884,22 @@ impl SwiftPullApp {
             Ok(()) => self.notify_msg("系统设置已保存，现有未完成任务已同步新配置", false, cx),
             Err(e) => self.notify_msg(format!("保存设置失败: {e}"), true, cx),
         }
+    }
+
+    pub fn check_updates_ui(&mut self, cx: &mut Context<Self>) {
+        let ctrl = self.controller.clone();
+        self.notify_msg("正在检测 GitHub 最新版本...", false, cx);
+        ctrl.runtime().spawn(async move {
+            ctrl.check_updates_async(false).await;
+        });
+    }
+
+    pub fn apply_update_ui(&mut self, cx: &mut Context<Self>) {
+        let ctrl = self.controller.clone();
+        self.notify_msg("正在下载并校验更新包，完成后将自动重启...", false, cx);
+        ctrl.runtime().spawn(async move {
+            let _ = ctrl.download_and_apply_update_async().await;
+        });
     }
 
     pub fn parse_share_link_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1455,6 +1474,10 @@ impl Render for SwiftPullApp {
         let total_speed = self.snapshot.total_speed_bps();
         let rpc_online = self.snapshot.rpc_online;
         let rpc_addr = self.snapshot.rpc_addr.clone();
+        let update_badge_ver = match &self.snapshot.update_state {
+            core_model::UpdateState::Available(info) => Some(info.version.clone()),
+            _ => None,
+        };
         let page = self.active_page;
         let toast = self.toast.clone();
         let dark_mode = self.dark_mode;
@@ -1601,12 +1624,35 @@ impl Render for SwiftPullApp {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(rpc_addr),
-                                    ),
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .truncate()
+                                                    .child(rpc_addr),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!("v{}", core_model::APP_VERSION)),
+                                            ),
+                                    )
+                                    .when_some(update_badge_ver, |el, ver| {
+                                        el.child(
+                                            Button::new("sidebar-update-pill")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::Download)
+                                                .label(format!("发现新版本 v{ver}"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.switch_page(Page::Settings, cx);
+                                                })),
+                                        )
+                                    }),
                             )
                             // Theme + Material quick controls
                             .child(

@@ -1,10 +1,11 @@
 use crate::app::SwiftPullApp;
 use crate::theme_glass;
-use core_model::GlassMaterial;
+use core_model::{APP_VERSION, GlassMaterial, UpdateState, format_bytes};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -12,12 +13,140 @@ use gpui_kit::*;
 pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl IntoElement {
     let dark = app.dark_mode;
     let mat = app.glass_material;
+    let update_state = app.snapshot.update_state.clone();
+    let is_checking = matches!(update_state, UpdateState::Checking);
+    let is_busy_update = matches!(
+        update_state,
+        UpdateState::Downloading { .. } | UpdateState::Applying { .. }
+    );
+    let available_info = match &update_state {
+        UpdateState::Available(info) => Some(info.clone()),
+        _ => None,
+    };
+    let update_tag = match &update_state {
+        UpdateState::Idle => Tag::secondary().child(format!("当前 v{APP_VERSION}")),
+        UpdateState::Checking => Tag::info().child("正在检测..."),
+        UpdateState::UpToDate { current_version } => {
+            Tag::success().child(format!("已是最新版 v{current_version}"))
+        }
+        UpdateState::Available(info) => Tag::primary().child(format!("发现新版本 v{}", info.version)),
+        UpdateState::Downloading {
+            version,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let pct = match total_bytes {
+                Some(t) if *t > 0 => format!(" ({:.0}%)", (*downloaded_bytes as f64 / *t as f64) * 100.0),
+                _ => format!(" ({})", format_bytes(*downloaded_bytes)),
+            };
+            Tag::info().child(format!("下载 v{version}{pct}"))
+        }
+        UpdateState::Applying { version } => Tag::warning().child(format!("正在应用 v{version}...")),
+        UpdateState::Error(_) => Tag::danger().child("检测/更新失败"),
+    };
+    let update_err = match &update_state {
+        UpdateState::Error(msg) => Some(msg.clone()),
+        _ => None,
+    };
 
     v_flex()
         .id("settings-scroll")
         .size_full()
         .overflow_y_scroll()
         .gap_4()
+        // Online Auto-Updater Card
+        .child(
+            theme_glass::glass_card(dark, mat)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("软件在线更新（GitHub Releases）"),
+                                )
+                                .child(update_tag),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("upd-check")
+                                        .outline()
+                                        .small()
+                                        .loading(is_checking)
+                                        .icon(IconName::RefreshCw)
+                                        .label("检查更新")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_updates_ui(cx);
+                                        })),
+                                )
+                                .when(available_info.is_some() && !is_busy_update, |el| {
+                                    el.child(
+                                        Button::new("upd-apply")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Download)
+                                            .label("立即下载并更新")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_update_ui(cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    Switch::new("cfg-auto-update")
+                        .label("启动时自动检测 GitHub 新版本（支持 SHA-256 校验与静默覆盖重启）")
+                        .checked(app.cfg_auto_update)
+                        .on_change(cx.listener(|this, val, _, cx| {
+                            this.cfg_auto_update = *val;
+                            cx.notify();
+                        })),
+                )
+                .when_some(available_info, |el, info| {
+                    let preview: String = info.notes.lines().take(5).collect::<Vec<_>>().join("\n");
+                    el.child(
+                        theme_glass::glass_well(dark, mat)
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!(
+                                        "新版本 v{} · 附件: {}",
+                                        info.version, info.asset_name
+                                    )),
+                            )
+                            .when(!preview.trim().is_empty(), |w| {
+                                w.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(preview),
+                                )
+                            }),
+                    )
+                })
+                .when_some(update_err, |el, msg| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(msg),
+                    )
+                }),
+        )
         // Appearance & Liquid Glass Material
         .child(
             theme_glass::glass_card(dark, mat)
