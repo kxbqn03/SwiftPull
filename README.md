@@ -1,6 +1,23 @@
 # SwiftPull
 
+![Rust](https://img.shields.io/badge/Rust-1.101+-DEA584?logo=rust&logoColor=white)
+![UI](https://img.shields.io/badge/UI-GPUI_0.3_Liquid_Glass-38BDF8)
+![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-22C55E)
+
 纯 Rust 编写的 **Apple 液态玻璃（Liquid Glass）** 多线程下载器与网盘直链统一调度客户端（UI 与核心逻辑 100% Rust，零 JS / 零 HTML / 零 WebView）。
+
+## 界面预览（Screenshots）
+
+![SwiftPull 下载任务 — Apple 液态玻璃与 128 线程自适应限流](docs/screenshots/01-downloads.png)
+
+| 内置引擎托管（Aria2 / Motrix / Gopeed 自动在线） | 网盘解析中心（免登录分享解析 + 官方扫码登录） |
+| :---: | :---: |
+| ![内置引擎托管](docs/screenshots/03-engines.png) | ![网盘解析中心](docs/screenshots/02-netdisk.png) |
+
+| 外观与液态玻璃材质设置（实时 DWM 切换） |
+| :---: |
+| ![外观与液态玻璃材质设置](docs/screenshots/04-settings.png) |
 
 ## 核心特性
 

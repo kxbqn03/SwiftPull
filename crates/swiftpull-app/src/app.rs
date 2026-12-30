@@ -333,10 +333,23 @@ impl SwiftPullApp {
         })
         .detach();
 
+        let initial_page = match std::env::var("SWIFTPULL_INITIAL_PAGE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("new") => Page::NewTask,
+            Some("netdisk") => Page::Netdisk,
+            Some("engines") => Page::Engines,
+            Some("linkswift") => Page::LinkSwift,
+            Some("settings") => Page::Settings,
+            _ => Page::Downloads,
+        };
+
         Self {
             controller,
             snapshot,
-            active_page: Page::Downloads,
+            active_page: initial_page,
             task_filter: TaskFilter::All,
             netdisk_tab: NetdiskTab::ShareLink,
             toast: None,
