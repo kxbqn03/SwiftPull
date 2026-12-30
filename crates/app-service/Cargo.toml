@@ -1,0 +1,16 @@
+[package]
+name = "app-service"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+core-model.workspace = true
+engine-adapters.workspace = true
+engine-native.workspace = true
+parking_lot.workspace = true
+parser.workspace = true
+rpc-server.workspace = true
+storage.workspace = true
+tokio.workspace = true
+tracing.workspace = true

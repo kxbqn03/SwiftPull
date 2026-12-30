@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+
+# Binaries & debug symbols
+*.exe
+*.dll
+*.pdb
+
+# Local runtime state & databases
+*.swp
+*.tmp
+*.db
+*.db-wal
+*.db-shm
+secrets.bin
+config.toml
+engines/
+
+# Internal daily reports (keep local)
+docs/daily-reports/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

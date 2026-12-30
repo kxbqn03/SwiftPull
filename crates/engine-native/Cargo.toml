@@ -1,0 +1,23 @@
+[package]
+name = "engine-native"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+storage.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+winreg.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

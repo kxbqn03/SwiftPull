@@ -1,0 +1,659 @@
+pub mod sidecar;
+pub use sidecar::{ManagedEngineKind, SidecarManager};
+
+use chrono::Utc;
+use core_model::{
+    AppConfig, AppResult, BackendHealth, BackendKind, DownloadRequest, GopeedEndpointConfig,
+    IdmConfig, RpcEndpointConfig, SwiftPullError,
+};
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct DispatchResult {
+    pub backend: BackendKind,
+    pub external_gid: String,
+    pub message: String,
+}
+
+fn http_client() -> AppResult<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| SwiftPullError::Network(e.to_string()))
+}
+
+#[derive(Clone)]
+pub struct Aria2Adapter {
+    backend: BackendKind,
+    endpoint: RpcEndpointConfig,
+}
+
+impl Aria2Adapter {
+    pub fn aria2(endpoint: RpcEndpointConfig) -> Self {
+        Self {
+            backend: BackendKind::Aria2,
+            endpoint,
+        }
+    }
+
+    pub fn motrix(endpoint: RpcEndpointConfig) -> Self {
+        Self {
+            backend: BackendKind::Motrix,
+            endpoint,
+        }
+    }
+
+    fn token_param(&self) -> Option<Value> {
+        let s = self.endpoint.secret.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(Value::String(format!("token:{s}")))
+        }
+    }
+
+    pub async fn call_rpc(&self, method: &str, mut params: Vec<Value>) -> AppResult<Value> {
+        if let Some(tok) = self.token_param() {
+            params.insert(0, tok);
+        }
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": format!("swiftpull-{}", Utc::now().timestamp_millis()),
+            "method": method,
+            "params": params,
+        });
+        let client = http_client()?;
+        let resp = client
+            .post(&self.endpoint.url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| SwiftPullError::Backend {
+                backend: self.backend.label().to_string(),
+                message: e.to_string(),
+            })?;
+        let val: Value = resp.json().await.map_err(|e| SwiftPullError::Backend {
+            backend: self.backend.label().to_string(),
+            message: e.to_string(),
+        })?;
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown rpc error");
+            return Err(SwiftPullError::Backend {
+                backend: self.backend.label().to_string(),
+                message: msg.to_string(),
+            });
+        }
+        Ok(val.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn health(&self) -> BackendHealth {
+        match self.call_rpc("aria2.getVersion", vec![]).await {
+            Ok(res) => {
+                let version = res
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                BackendHealth {
+                    backend: self.backend,
+                    online: true,
+                    version: version.clone(),
+                    message: format!(
+                        "在线 ({})",
+                        version.unwrap_or_else(|| "unknown".to_string())
+                    ),
+                    checked_at: Utc::now(),
+                }
+            }
+            Err(e) => BackendHealth {
+                backend: self.backend,
+                online: false,
+                version: None,
+                message: e.to_string(),
+                checked_at: Utc::now(),
+            },
+        }
+    }
+
+    pub async fn dispatch(&self, req: &DownloadRequest) -> AppResult<DispatchResult> {
+        let mut opts = serde_json::Map::new();
+        opts.insert(
+            "dir".to_string(),
+            Value::String(req.save_dir.to_string_lossy().into_owned()),
+        );
+        if let Some(name) = req.filename.as_deref().filter(|s| !s.trim().is_empty()) {
+            opts.insert("out".to_string(), Value::String(name.to_string()));
+        }
+        opts.insert(
+            "split".to_string(),
+            Value::String(req.threads.clamp(1, core_model::MAX_THREADS).to_string()),
+        );
+        if !req.headers.is_empty() {
+            let header_lines: Vec<Value> = req
+                .headers
+                .iter()
+                .map(|(k, v)| Value::String(format!("{k}: {v}")))
+                .collect();
+            opts.insert("header".to_string(), Value::Array(header_lines));
+        }
+        if let Some(proxy) = req.proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+            opts.insert("all-proxy".to_string(), Value::String(proxy.to_string()));
+        }
+
+        let res = self
+            .call_rpc("aria2.addUri", vec![json!([req.url]), Value::Object(opts)])
+            .await?;
+        let gid = res
+            .as_str()
+            .ok_or_else(|| SwiftPullError::Backend {
+                backend: self.backend.label().to_string(),
+                message: format!("missing gid in response: {res}"),
+            })?
+            .to_string();
+        Ok(DispatchResult {
+            backend: self.backend,
+            external_gid: gid.clone(),
+            message: format!("已推送到 {} (GID: {gid})", self.backend.label()),
+        })
+    }
+
+    pub async fn pause(&self, gid: &str) -> AppResult<()> {
+        let _ = self.call_rpc("aria2.pause", vec![json!(gid)]).await?;
+        Ok(())
+    }
+
+    pub async fn unpause(&self, gid: &str) -> AppResult<()> {
+        let _ = self.call_rpc("aria2.unpause", vec![json!(gid)]).await?;
+        Ok(())
+    }
+
+    pub async fn remove(&self, gid: &str) -> AppResult<()> {
+        let _ = self.call_rpc("aria2.remove", vec![json!(gid)]).await?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct GopeedAdapter {
+    endpoint: GopeedEndpointConfig,
+}
+
+impl GopeedAdapter {
+    pub fn new(endpoint: GopeedEndpointConfig) -> Self {
+        Self { endpoint }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.endpoint.base_url.trim_end_matches('/'), path)
+    }
+
+    fn apply_auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let token = self.endpoint.token.trim();
+        if token.is_empty() {
+            rb
+        } else {
+            rb.header("X-Api-Token", token)
+        }
+    }
+
+    pub async fn health(&self) -> BackendHealth {
+        let client = match http_client() {
+            Ok(c) => c,
+            Err(e) => {
+                return BackendHealth {
+                    backend: BackendKind::Gopeed,
+                    online: false,
+                    version: None,
+                    message: e.to_string(),
+                    checked_at: Utc::now(),
+                };
+            }
+        };
+        match self.apply_auth(client.get(self.url("/api/v1/info"))).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body: Value = resp.json().await.unwrap_or(Value::Null);
+                let version = body
+                    .pointer("/data/version")
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("version").and_then(Value::as_str))
+                    .map(ToOwned::to_owned);
+                BackendHealth {
+                    backend: BackendKind::Gopeed,
+                    online: true,
+                    version: version.clone(),
+                    message: format!(
+                        "在线 ({})",
+                        version.unwrap_or_else(|| "Gopeed".to_string())
+                    ),
+                    checked_at: Utc::now(),
+                }
+            }
+            Ok(resp) => BackendHealth {
+                backend: BackendKind::Gopeed,
+                online: false,
+                version: None,
+                message: format!("HTTP {}", resp.status()),
+                checked_at: Utc::now(),
+            },
+            Err(e) => BackendHealth {
+                backend: BackendKind::Gopeed,
+                online: false,
+                version: None,
+                message: e.to_string(),
+                checked_at: Utc::now(),
+            },
+        }
+    }
+
+    pub async fn dispatch(&self, req: &DownloadRequest) -> AppResult<DispatchResult> {
+        let client = http_client()?;
+        let payload = json!({
+            "req": {
+                "url": req.url,
+                "extra": {
+                    "header": req.headers,
+                }
+            },
+            "opt": {
+                "name": req.filename.clone().unwrap_or_default(),
+                "path": req.save_dir.to_string_lossy().into_owned(),
+                "extra": {
+                    "connections": req.threads.clamp(1, core_model::MAX_THREADS),
+                }
+            }
+        });
+        let resp = self
+            .apply_auth(client.post(self.url("/api/v1/tasks")).json(&payload))
+            .send()
+            .await
+            .map_err(|e| SwiftPullError::Backend {
+                backend: "Gopeed".to_string(),
+                message: e.to_string(),
+            })?;
+        let val: Value = resp.json().await.map_err(|e| SwiftPullError::Backend {
+            backend: "Gopeed".to_string(),
+            message: e.to_string(),
+        })?;
+        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 {
+            let msg = val
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("gopeed api error");
+            return Err(SwiftPullError::Backend {
+                backend: "Gopeed".to_string(),
+                message: msg.to_string(),
+            });
+        }
+        let id = val
+            .get("data")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        Ok(DispatchResult {
+            backend: BackendKind::Gopeed,
+            external_gid: id.clone(),
+            message: format!("已推送到 Gopeed (ID: {id})"),
+        })
+    }
+
+    pub async fn pause(&self, id: &str) -> AppResult<()> {
+        let client = http_client()?;
+        let _ = self
+            .apply_auth(client.put(self.url(&format!("/api/v1/tasks/{id}/pause"))))
+            .send()
+            .await
+            .map_err(|e| SwiftPullError::Backend {
+                backend: "Gopeed".to_string(),
+                message: e.to_string(),
+            })?;
+        Ok(())
+    }
+
+    pub async fn unpause(&self, id: &str) -> AppResult<()> {
+        let client = http_client()?;
+        let _ = self
+            .apply_auth(client.put(self.url(&format!("/api/v1/tasks/{id}/continue"))))
+            .send()
+            .await
+            .map_err(|e| SwiftPullError::Backend {
+                backend: "Gopeed".to_string(),
+                message: e.to_string(),
+            })?;
+        Ok(())
+    }
+
+    pub async fn remove(&self, id: &str) -> AppResult<()> {
+        let client = http_client()?;
+        let _ = self
+            .apply_auth(client.delete(self.url(&format!("/api/v1/tasks/{id}"))))
+            .send()
+            .await
+            .map_err(|e| SwiftPullError::Backend {
+                backend: "Gopeed".to_string(),
+                message: e.to_string(),
+            })?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct IdmAdapter {
+    cfg: IdmConfig,
+}
+
+impl IdmAdapter {
+    pub fn new(cfg: IdmConfig) -> Self {
+        Self { cfg }
+    }
+
+    pub fn locate_exe(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.cfg.exe_path {
+            if p.exists() {
+                return Some(p.clone());
+            }
+        }
+        discover_idm_exe()
+    }
+
+    pub fn health(&self) -> BackendHealth {
+        match self.locate_exe() {
+            Some(path) => BackendHealth {
+                backend: BackendKind::Idm,
+                online: true,
+                version: Some("已检测".to_string()),
+                message: format!("已定位: {}", path.to_string_lossy()),
+                checked_at: Utc::now(),
+            },
+            None => BackendHealth {
+                backend: BackendKind::Idm,
+                online: false,
+                version: None,
+                message: "未检测到 IDMan.exe（仍可导出 .ef2 文件）".to_string(),
+                checked_at: Utc::now(),
+            },
+        }
+    }
+
+    pub fn build_ef2_content(req: &DownloadRequest) -> String {
+        let mut lines = Vec::new();
+        lines.push("<".to_string());
+        lines.push(req.url.clone());
+        for (k, v) in &req.headers {
+            let lower = k.to_ascii_lowercase();
+            match lower.as_str() {
+                "cookie" => lines.push(format!("cookie: {v}")),
+                "referer" => lines.push(format!("referer: {v}")),
+                "user-agent" => lines.push(format!("User-Agent: {v}")),
+                _ => lines.push(format!("{k}: {v}")),
+            }
+        }
+        lines.push(">".to_string());
+        let mut out = lines.join("\r\n");
+        out.push_str("\r\n");
+        out
+    }
+
+    pub fn export_ef2(&self, req: &DownloadRequest) -> AppResult<PathBuf> {
+        let dir = self
+            .cfg
+            .ef2_export_dir
+            .clone()
+            .unwrap_or_else(|| req.save_dir.clone());
+        fs::create_dir_all(&dir).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+        let base_name = req
+            .filename
+            .clone()
+            .unwrap_or_else(|| "swiftpull_task".to_string());
+        let ef2_path = dir.join(format!("{base_name}.ef2"));
+        fs::write(&ef2_path, Self::build_ef2_content(req))
+            .map_err(|e| SwiftPullError::Io(e.to_string()))?;
+        Ok(ef2_path)
+    }
+
+    pub fn dispatch(&self, req: &DownloadRequest) -> AppResult<DispatchResult> {
+        if self.cfg.prefer_ef2_with_headers && !req.headers.is_empty() {
+            let ef2 = self.export_ef2(req)?;
+            return Ok(DispatchResult {
+                backend: BackendKind::Idm,
+                external_gid: ef2.to_string_lossy().into_owned(),
+                message: format!(
+                    "任务含自定义请求头，已导出 IDM .ef2: {}",
+                    ef2.to_string_lossy()
+                ),
+            });
+        }
+        let exe = self.locate_exe().ok_or_else(|| SwiftPullError::Backend {
+            backend: "IDM".to_string(),
+            message: "未找到 IDMan.exe，请在引擎设置中指定路径".to_string(),
+        })?;
+        let mut cmd = Command::new(&exe);
+        cmd.arg("/d").arg(&req.url);
+        cmd.arg("/p").arg(&req.save_dir);
+        if let Some(name) = req.filename.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("/f").arg(name);
+        }
+        cmd.arg("/n").arg("/a");
+        cmd.spawn().map_err(|e| SwiftPullError::Backend {
+            backend: "IDM".to_string(),
+            message: e.to_string(),
+        })?;
+        Ok(DispatchResult {
+            backend: BackendKind::Idm,
+            external_gid: format!("idm-{}", Utc::now().timestamp_millis()),
+            message: format!("已调用 IDMan.exe 添加队列任务: {}", exe.to_string_lossy()),
+        })
+    }
+}
+
+pub fn discover_idm_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu.open_subkey("Software\\DownloadManager") {
+            if let Ok(val) = key.get_value::<String, _>("ExePath") {
+                let p = PathBuf::from(val);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        for sub in [
+            "SOFTWARE\\WOW6432Node\\Internet Download Manager",
+            "SOFTWARE\\Internet Download Manager",
+        ] {
+            if let Ok(key) = hklm.open_subkey(sub) {
+                if let Ok(val) = key.get_value::<String, _>("ExePath") {
+                    let p = PathBuf::from(val);
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    for candidate in [
+        r"C:\Program Files (x86)\Internet Download Manager\IDMan.exe",
+        r"C:\Program Files\Internet Download Manager\IDMan.exe",
+    ] {
+        let p = Path::new(candidate);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+pub async fn dispatch_external(cfg: &AppConfig, req: &DownloadRequest) -> AppResult<DispatchResult> {
+    match req.backend {
+        BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2.clone()).dispatch(req).await,
+        BackendKind::Motrix => Aria2Adapter::motrix(cfg.motrix.clone()).dispatch(req).await,
+        BackendKind::Gopeed => GopeedAdapter::new(cfg.gopeed.clone()).dispatch(req).await,
+        BackendKind::Idm => IdmAdapter::new(cfg.idm.clone()).dispatch(req),
+        BackendKind::Native => Err(SwiftPullError::InvalidInput(
+            "Native backend is handled by engine-native".to_string(),
+        )),
+    }
+}
+
+pub async fn check_all_health(cfg: &AppConfig) -> Vec<BackendHealth> {
+    let aria2 = Aria2Adapter::aria2(cfg.aria2.clone());
+    let motrix = Aria2Adapter::motrix(cfg.motrix.clone());
+    let gopeed = GopeedAdapter::new(cfg.gopeed.clone());
+    let idm = IdmAdapter::new(cfg.idm.clone());
+
+    let (h_aria2, h_motrix, h_gopeed) = tokio::join!(aria2.health(), motrix.health(), gopeed.health());
+    let h_idm = idm.health();
+
+    let h_native = BackendHealth {
+        backend: BackendKind::Native,
+        online: true,
+        version: Some("0.1.0".to_string()),
+        message: "内置动态分片多线程引擎就绪".to_string(),
+        checked_at: Utc::now(),
+    };
+
+    vec![h_native, h_aria2, h_motrix, h_gopeed, h_idm]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn aria2_and_motrix_jsonrpc_dispatch_payload() {
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cap_clone = captured.clone();
+        let app = Router::new()
+            .route(
+                "/jsonrpc",
+                post(move |Json(body): Json<Value>| {
+                    let cap = cap_clone.clone();
+                    async move {
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        cap.lock().push(body.clone());
+                        if method == "aria2.getVersion" {
+                            Json(json!({"id":"1","jsonrpc":"2.0","result":{"version":"1.37.0"}}))
+                        } else {
+                            Json(json!({"id":"1","jsonrpc":"2.0","result":"gid-abc-123"}))
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = Aria2Adapter::aria2(RpcEndpointConfig {
+            url: format!("http://{addr}/jsonrpc"),
+            secret: "mysecret".into(),
+            enabled: true,
+            auto_start_managed: true,
+        });
+        let health = adapter.health().await;
+        assert!(health.online);
+        assert_eq!(health.version.as_deref(), Some("1.37.0"));
+
+        let mut req = DownloadRequest::new("https://example.com/a.zip", PathBuf::from("D:\\DL"));
+        req.filename = Some("a.zip".into());
+        req.headers.insert("Cookie".into(), "k=v".into());
+        let res = adapter.dispatch(&req).await.unwrap();
+        assert_eq!(res.external_gid, "gid-abc-123");
+
+        let sent = captured.lock();
+        let add = &sent[1];
+        assert_eq!(add["method"], "aria2.addUri");
+        assert_eq!(add["params"][0], "token:mysecret");
+        assert_eq!(add["params"][2]["out"], "a.zip");
+        assert_eq!(add["params"][2]["header"][0], "Cookie: k=v");
+    }
+
+    #[tokio::test]
+    async fn gopeed_rest_dispatch_payload() {
+        let captured = Arc::new(Mutex::new(None::<Value>));
+        let cap_clone = captured.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/info",
+                get(|| async { Json(json!({"code":0,"data":{"version":"1.6.0"}})) }),
+            )
+            .route(
+                "/api/v1/tasks",
+                post(move |Json(body): Json<Value>| {
+                    let cap = cap_clone.clone();
+                    async move {
+                        *cap.lock() = Some(body);
+                        Json(json!({"code":0,"data":"gopeed-task-99"}))
+                    }
+                }),
+            )
+            .with_state(());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = GopeedAdapter::new(GopeedEndpointConfig {
+            base_url: format!("http://{addr}"),
+            token: "tok".into(),
+            enabled: true,
+            auto_start_managed: true,
+        });
+        let h = adapter.health().await;
+        assert!(h.online);
+        let mut req = DownloadRequest::new("https://example.com/b.iso", PathBuf::from("D:\\DL"));
+        req.filename = Some("b.iso".into());
+        req.headers.insert("Referer".into(), "https://pan.quark.cn/".into());
+        let res = adapter.dispatch(&req).await.unwrap();
+        assert_eq!(res.external_gid, "gopeed-task-99");
+
+        let sent = captured.lock().clone().unwrap();
+        assert_eq!(sent["req"]["url"], "https://example.com/b.iso");
+        assert_eq!(sent["req"]["extra"]["header"]["Referer"], "https://pan.quark.cn/");
+        assert_eq!(sent["opt"]["name"], "b.iso");
+    }
+
+    #[test]
+    fn idm_ef2_export_contains_headers() {
+        let dir = std::env::temp_dir().join(format!("swp_ef2_{}", core_model::new_task_id()));
+        let mut req = DownloadRequest::new("https://cdn.example.com/f.bin", dir.clone());
+        req.filename = Some("f.bin".into());
+        req.headers.insert("Cookie".into(), "sid=123".into());
+        req.headers.insert("Referer".into(), "https://pan.quark.cn/".into());
+        req.headers.insert("User-Agent".into(), "Mozilla/5.0".into());
+
+        let adapter = IdmAdapter::new(IdmConfig {
+            exe_path: None,
+            ef2_export_dir: Some(dir.clone()),
+            bridge_port: None,
+            prefer_ef2_with_headers: true,
+        });
+        let ef2 = adapter.export_ef2(&req).unwrap();
+        let text = fs::read_to_string(&ef2).unwrap();
+        assert!(text.starts_with("<\r\nhttps://cdn.example.com/f.bin\r\n"));
+        assert!(text.contains("cookie: sid=123\r\n"));
+        assert!(text.contains("referer: https://pan.quark.cn/\r\n"));
+        assert!(text.contains("User-Agent: Mozilla/5.0\r\n"));
+        assert!(text.ends_with(">\r\n"));
+        let _ = fs::remove_dir_all(dir);
+    }
+}

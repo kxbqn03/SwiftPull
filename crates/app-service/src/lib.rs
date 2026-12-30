@@ -1,0 +1,974 @@
+use chrono::Utc;
+use core_model::{
+    AppConfig, AppResult, BackendHealth, BackendKind, DownloadRequest, DownloadTask,
+    IncomingPushLog, ManagedEngineStatus, NetdiskEntry, ResolvedFile, ShareFileItem,
+    ShareParseResult, ShareProvider, TaskId, TaskStatus, new_task_id,
+};
+use engine_adapters::{
+    Aria2Adapter, GopeedAdapter, ManagedEngineKind, SidecarManager, check_all_health,
+    dispatch_external,
+};
+use engine_native::NativeEngine;
+use parking_lot::RwLock;
+use rpc_server::{RpcHost, RpcServerHandle, start_rpc_server};
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
+use storage::{
+    ConfigStore, SECRET_BAIDU_COOKIE, SECRET_QUARK_COOKIE, SecretStore, Storage,
+    default_app_data_dir,
+};
+use tokio::runtime::{Builder, Runtime};
+
+#[derive(Debug, Clone)]
+pub struct AppSnapshot {
+    pub tasks: Vec<DownloadTask>,
+    pub push_logs: Vec<IncomingPushLog>,
+    pub health: Vec<BackendHealth>,
+    pub managed_engines: Vec<ManagedEngineStatus>,
+    pub rpc_online: bool,
+    pub rpc_addr: String,
+    pub rpc_error: Option<String>,
+    pub config: AppConfig,
+    pub version: u64,
+}
+
+impl AppSnapshot {
+    pub fn total_speed_bps(&self) -> u64 {
+        self.tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Downloading)
+            .map(|t| t.speed_bps)
+            .sum()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.status.is_active()).count()
+    }
+}
+
+struct ControllerState {
+    tasks: HashMap<TaskId, DownloadTask>,
+    push_logs: Vec<IncomingPushLog>,
+    health: Vec<BackendHealth>,
+    managed_engines: Vec<ManagedEngineStatus>,
+    config: AppConfig,
+    rpc_online: bool,
+    rpc_addr: String,
+    rpc_error: Option<String>,
+    version: u64,
+}
+
+#[derive(Clone)]
+pub struct AppController {
+    rt: Arc<Runtime>,
+    storage: Storage,
+    config_store: Arc<ConfigStore>,
+    secrets: SecretStore,
+    cookie_cache: Arc<RwLock<HashMap<String, String>>>,
+    engine: NativeEngine,
+    sidecars: SidecarManager,
+    state: Arc<RwLock<ControllerState>>,
+    rpc_handle: Arc<RwLock<Option<RpcServerHandle>>>,
+}
+
+impl AppController {
+    pub fn new_default() -> AppResult<Self> {
+        let data_dir = default_app_data_dir();
+        let db_path = data_dir.join("swiftpull.db");
+        let cfg_store = ConfigStore::new(data_dir.join("config.toml"));
+        let secrets = SecretStore::default_store();
+        let storage = Storage::open(&db_path)?;
+        let mut config = cfg_store.load().unwrap_or_default();
+        if let Ok(Some(env_port)) = std::env::var("SWIFTPULL_RPC_PORT").map(|s| s.parse::<u16>().ok()) {
+            config.rpc_port = env_port;
+        }
+        Self::new_with_deps(storage, cfg_store, secrets, config)
+    }
+
+    pub fn new_with_deps(
+        storage: Storage,
+        config_store: ConfigStore,
+        secrets: SecretStore,
+        config: AppConfig,
+    ) -> AppResult<Self> {
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("swiftpull-tokio")
+                .build()
+                .map_err(|e| core_model::SwiftPullError::Io(e.to_string()))?,
+        );
+
+        let mut loaded_tasks = storage.list_tasks().unwrap_or_default();
+        let target_threads = config.default_threads.clamp(1, core_model::MAX_THREADS);
+        // Reset interrupted active tasks to Paused and adapt unfinished Native tasks to current config.
+        for t in &mut loaded_tasks {
+            let mut dirty = false;
+            if t.status.is_active() {
+                t.status = TaskStatus::Paused;
+                t.speed_bps = 0;
+                t.active_threads = 0;
+                t.eta_secs = None;
+                dirty = true;
+            }
+            if t.backend == BackendKind::Native
+                && !matches!(
+                    t.status,
+                    TaskStatus::Completed | TaskStatus::DispatchedExternal
+                )
+            {
+                if t.threads != target_threads {
+                    t.threads = target_threads;
+                    dirty = true;
+                }
+                if t.proxy != config.proxy_url {
+                    t.proxy = config.proxy_url.clone();
+                    dirty = true;
+                }
+            }
+            if dirty {
+                let _ = storage.upsert_task(t);
+            }
+        }
+        let mut task_map = HashMap::new();
+        for t in loaded_tasks {
+            task_map.insert(t.id.clone(), t);
+        }
+        let push_logs = storage.list_push_logs(100).unwrap_or_default();
+
+        let sidecars = SidecarManager::new(default_app_data_dir().join("engines"));
+        let managed_engines = sidecars.statuses();
+
+        let state = Arc::new(RwLock::new(ControllerState {
+            tasks: task_map,
+            push_logs,
+            health: vec![BackendHealth {
+                backend: BackendKind::Native,
+                online: true,
+                version: Some("0.1.0".to_string()),
+                message: "内置动态分片多线程引擎就绪".to_string(),
+                checked_at: Utc::now(),
+            }],
+            managed_engines,
+            config: config.clone(),
+            rpc_online: false,
+            rpc_addr: format!("{}:{}", config.rpc_host, config.rpc_port),
+            rpc_error: None,
+            version: 1,
+        }));
+
+        let state_for_cb = state.clone();
+        let on_update = Arc::new(move |task: &DownloadTask| {
+            let mut st = state_for_cb.write();
+            st.tasks.insert(task.id.clone(), task.clone());
+            st.version = st.version.wrapping_add(1);
+        });
+        let engine = NativeEngine::new(storage.clone(), on_update);
+        engine.set_speed_limit_kbps(config.speed_limit_kbps);
+
+        let mut initial_cookies = HashMap::new();
+        if let Ok(Some(qk)) = secrets.get(SECRET_QUARK_COOKIE) {
+            initial_cookies.insert(SECRET_QUARK_COOKIE.to_string(), qk);
+        }
+        if let Ok(Some(bd)) = secrets.get(SECRET_BAIDU_COOKIE) {
+            initial_cookies.insert(SECRET_BAIDU_COOKIE.to_string(), bd);
+        }
+
+        let controller = Self {
+            rt,
+            storage,
+            config_store: Arc::new(config_store),
+            secrets,
+            cookie_cache: Arc::new(RwLock::new(initial_cookies)),
+            engine,
+            sidecars,
+            state,
+            rpc_handle: Arc::new(RwLock::new(None)),
+        };
+
+        if config.rpc_enabled {
+            controller.restart_rpc_server();
+        }
+        controller.auto_start_installed_sidecars();
+        controller.refresh_health_async();
+
+        Ok(controller)
+    }
+
+    pub fn runtime(&self) -> Arc<Runtime> {
+        self.rt.clone()
+    }
+
+    pub fn snapshot(&self) -> AppSnapshot {
+        let st = self.state.read();
+        let mut tasks: Vec<DownloadTask> = st.tasks.values().cloned().collect();
+        tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        AppSnapshot {
+            tasks,
+            push_logs: st.push_logs.clone(),
+            health: st.health.clone(),
+            managed_engines: st.managed_engines.clone(),
+            rpc_online: st.rpc_online,
+            rpc_addr: st.rpc_addr.clone(),
+            rpc_error: st.rpc_error.clone(),
+            config: st.config.clone(),
+            version: st.version,
+        }
+    }
+
+    pub fn snapshot_version(&self) -> u64 {
+        self.state.read().version
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.state.read().config.clone()
+    }
+
+    pub fn save_config(&self, mut cfg: AppConfig) -> AppResult<()> {
+        cfg.default_threads = cfg.default_threads.clamp(1, core_model::MAX_THREADS);
+        let (rpc_changed, speed_changed, threads_changed, proxy_changed, mirrors_changed) = {
+            let st = self.state.read();
+            let rpc_diff = st.config.rpc_host != cfg.rpc_host
+                || st.config.rpc_port != cfg.rpc_port
+                || st.config.rpc_enabled != cfg.rpc_enabled
+                || st.config.rpc_secret != cfg.rpc_secret;
+            let speed_diff = st.config.speed_limit_kbps != cfg.speed_limit_kbps;
+            let threads_diff = st.config.default_threads != cfg.default_threads;
+            let proxy_diff = st.config.proxy_url != cfg.proxy_url;
+            let mirrors_diff = st.config.github_mirrors != cfg.github_mirrors;
+            (rpc_diff, speed_diff, threads_diff, proxy_diff, mirrors_diff)
+        };
+        self.config_store.save(&cfg)?;
+        let mut active_reloads: Vec<(TaskId, Option<Vec<String>>)> = Vec::new();
+        {
+            let mut st = self.state.write();
+            st.config = cfg.clone();
+            if threads_changed || proxy_changed || mirrors_changed {
+                let now = Utc::now();
+                let mut updated_inactive = Vec::new();
+                for t in st.tasks.values_mut() {
+                    if t.backend != BackendKind::Native
+                        || matches!(
+                            t.status,
+                            TaskStatus::Completed | TaskStatus::DispatchedExternal
+                        )
+                    {
+                        continue;
+                    }
+                    let new_mirrors = if parser::is_github_release_url(&t.url) {
+                        Some(parser::build_github_mirrors(&t.url, &cfg.github_mirrors))
+                    } else {
+                        None
+                    };
+                    if matches!(t.status, TaskStatus::Downloading | TaskStatus::Probing) {
+                        active_reloads.push((t.id.clone(), new_mirrors));
+                    } else {
+                        t.threads = cfg.default_threads;
+                        t.proxy = cfg.proxy_url.clone();
+                        if let Some(mirrors) = new_mirrors {
+                            t.mirror_urls = mirrors;
+                            if t.origin == core_model::SourceOrigin::Manual {
+                                t.origin = core_model::SourceOrigin::GitHubParser;
+                            }
+                        }
+                        t.updated_at = now;
+                        updated_inactive.push(t.clone());
+                    }
+                }
+                for t in updated_inactive {
+                    let _ = self.storage.upsert_task(&t);
+                }
+            }
+            st.version = st.version.wrapping_add(1);
+        }
+        if !active_reloads.is_empty() {
+            let engine = self.engine.clone();
+            let threads = cfg.default_threads;
+            let proxy = cfg.proxy_url.clone();
+            for (task_id, new_mirrors) in active_reloads {
+                let eng = engine.clone();
+                let prx = proxy.clone();
+                self.rt.spawn(async move {
+                    let _ = eng.reload_task(&task_id, threads, prx, new_mirrors).await;
+                });
+            }
+        }
+        if speed_changed {
+            self.engine.set_speed_limit_kbps(cfg.speed_limit_kbps);
+        }
+        if rpc_changed {
+            self.restart_rpc_server();
+        }
+        self.refresh_health_async();
+        Ok(())
+    }
+
+    pub fn restart_rpc_server(&self) {
+        if let Some(old) = self.rpc_handle.write().take() {
+            old.stop();
+        }
+        let cfg = self.config();
+        if !cfg.rpc_enabled {
+            let mut st = self.state.write();
+            st.rpc_online = false;
+            st.rpc_error = None;
+            st.version = st.version.wrapping_add(1);
+            return;
+        }
+        let host_arc: Arc<dyn RpcHost> = Arc::new(self.clone());
+        let state = self.state.clone();
+        let rpc_handle_slot = self.rpc_handle.clone();
+        self.rt.spawn(async move {
+            match start_rpc_server(&cfg.rpc_host, cfg.rpc_port, cfg.rpc_secret, host_arc).await {
+                Ok(handle) => {
+                    let addr = handle.bound_addr.to_string();
+                    *rpc_handle_slot.write() = Some(handle);
+                    let mut st = state.write();
+                    st.rpc_online = true;
+                    st.rpc_addr = addr;
+                    st.rpc_error = None;
+                    st.version = st.version.wrapping_add(1);
+                }
+                Err(err) => {
+                    let mut st = state.write();
+                    st.rpc_online = false;
+                    st.rpc_error = Some(err);
+                    st.version = st.version.wrapping_add(1);
+                }
+            }
+        });
+    }
+
+    pub fn submit_task(&self, mut req: DownloadRequest) -> AppResult<TaskId> {
+        let cfg = self.config();
+        if req.proxy.is_none() {
+            req.proxy = cfg.proxy_url.clone();
+        }
+        if req.save_dir.as_os_str().is_empty() {
+            req.save_dir = cfg.default_save_dir.clone();
+        }
+        if req.mirror_urls.is_empty() && parser::is_github_release_url(&req.url) {
+            req.mirror_urls = parser::build_github_mirrors(&req.url, &cfg.github_mirrors);
+            if req.origin == core_model::SourceOrigin::Manual {
+                req.origin = core_model::SourceOrigin::GitHubParser;
+            }
+        }
+        let task_id = new_task_id();
+        let mut task = DownloadTask::from_request(task_id.clone(), req.clone());
+        self.storage.upsert_task(&task)?;
+        {
+            let mut st = self.state.write();
+            st.tasks.insert(task.id.clone(), task.clone());
+            st.version = st.version.wrapping_add(1);
+        }
+
+        if task.backend == BackendKind::Native {
+            let engine = self.engine.clone();
+            let _guard = self.rt.enter();
+            engine.start_or_resume(task)?;
+        } else {
+            let state = self.state.clone();
+            let storage = self.storage.clone();
+            self.rt.spawn(async move {
+                match dispatch_external(&cfg, &req).await {
+                    Ok(res) => {
+                        task.status = TaskStatus::DispatchedExternal;
+                        task.external_gid = Some(res.external_gid);
+                        task.error = Some(res.message);
+                    }
+                    Err(e) => {
+                        task.status = TaskStatus::Failed;
+                        task.error = Some(e.to_string());
+                    }
+                }
+                task.updated_at = Utc::now();
+                let _ = storage.upsert_task(&task);
+                let mut st = state.write();
+                st.tasks.insert(task.id.clone(), task);
+                st.version = st.version.wrapping_add(1);
+            });
+        }
+
+        Ok(task_id)
+    }
+
+    pub fn pause_task(&self, id: &TaskId) -> AppResult<()> {
+        let task_opt = self.state.read().tasks.get(id).cloned();
+        let Some(task) = task_opt else {
+            return Ok(());
+        };
+        if task.backend == BackendKind::Native {
+            return self.engine.pause(id);
+        }
+        if let Some(gid) = task.external_gid {
+            let cfg = self.config();
+            let backend = task.backend;
+            self.rt.spawn(async move {
+                match backend {
+                    BackendKind::Aria2 => {
+                        let _ = Aria2Adapter::aria2(cfg.aria2).pause(&gid).await;
+                    }
+                    BackendKind::Motrix => {
+                        let _ = Aria2Adapter::motrix(cfg.motrix).pause(&gid).await;
+                    }
+                    BackendKind::Gopeed => {
+                        let _ = GopeedAdapter::new(cfg.gopeed).pause(&gid).await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+        Ok(())
+    }
+
+    pub fn resume_task(&self, id: &TaskId) -> AppResult<()> {
+        let task_opt = self.state.read().tasks.get(id).cloned();
+        let Some(mut task) = task_opt else {
+            return Ok(());
+        };
+        let cfg = self.config();
+        if parser::is_github_release_url(&task.url) {
+            task.mirror_urls = parser::build_github_mirrors(&task.url, &cfg.github_mirrors);
+            if task.origin == core_model::SourceOrigin::Manual {
+                task.origin = core_model::SourceOrigin::GitHubParser;
+            }
+        }
+        task.proxy = cfg.proxy_url.clone();
+        if task.backend == BackendKind::Native {
+            task.threads = cfg.default_threads.clamp(1, core_model::MAX_THREADS);
+            task.status = TaskStatus::Queued;
+            task.error = None;
+            let _guard = self.rt.enter();
+            return self.engine.start_or_resume(task);
+        }
+        let req = task.to_request();
+        let state = self.state.clone();
+        let storage = self.storage.clone();
+        self.rt.spawn(async move {
+            if let Some(gid) = task.external_gid.clone() {
+                let res = match task.backend {
+                    BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2.clone()).unpause(&gid).await,
+                    BackendKind::Motrix => Aria2Adapter::motrix(cfg.motrix.clone()).unpause(&gid).await,
+                    BackendKind::Gopeed => GopeedAdapter::new(cfg.gopeed.clone()).unpause(&gid).await,
+                    _ => Err(core_model::SwiftPullError::InvalidInput("manual".into())),
+                };
+                if res.is_ok() {
+                    return;
+                }
+            }
+            match dispatch_external(&cfg, &req).await {
+                Ok(res) => {
+                    task.status = TaskStatus::DispatchedExternal;
+                    task.external_gid = Some(res.external_gid);
+                    task.error = Some(res.message);
+                }
+                Err(e) => {
+                    task.status = TaskStatus::Failed;
+                    task.error = Some(e.to_string());
+                }
+            }
+            task.updated_at = Utc::now();
+            let _ = storage.upsert_task(&task);
+            let mut st = state.write();
+            st.tasks.insert(task.id.clone(), task);
+            st.version = st.version.wrapping_add(1);
+        });
+        Ok(())
+    }
+
+    pub fn remove_task(&self, id: &TaskId, delete_files: bool) -> AppResult<()> {
+        let task_opt = self.state.write().tasks.remove(id);
+        if let Some(task) = task_opt {
+            if task.backend == BackendKind::Native {
+                let _ = self.engine.cancel(id, delete_files);
+            }
+            if delete_files {
+                let _ = fs::remove_file(task.part_path());
+                let _ = fs::remove_file(task.final_path());
+            }
+        }
+        let _ = self.storage.delete_task(id);
+        let mut st = self.state.write();
+        st.version = st.version.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn pause_all(&self) {
+        let ids: Vec<TaskId> = self
+            .state
+            .read()
+            .tasks
+            .values()
+            .filter(|t| t.status.is_active())
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.pause_task(&id);
+        }
+    }
+
+    pub fn resume_all(&self) {
+        let ids: Vec<TaskId> = self
+            .state
+            .read()
+            .tasks
+            .values()
+            .filter(|t| matches!(t.status, TaskStatus::Paused | TaskStatus::Failed))
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.resume_task(&id);
+        }
+    }
+
+    pub fn refresh_health_async(&self) {
+        let cfg = self.config();
+        let state = self.state.clone();
+        let sidecars = self.sidecars.clone();
+        self.rt.spawn(async move {
+            let list = check_all_health(&cfg).await;
+            let managed = sidecars.statuses();
+            let mut st = state.write();
+            st.health = list;
+            st.managed_engines = managed;
+            st.version = st.version.wrapping_add(1);
+        });
+    }
+
+    fn auto_start_installed_sidecars(&self) {
+        let cfg = self.config();
+        let sidecars = self.sidecars.clone();
+        let state = self.state.clone();
+        self.rt.spawn(async move {
+            let mut started_any = false;
+            for kind in ManagedEngineKind::ALL {
+                let want = match kind {
+                    ManagedEngineKind::Aria2 => cfg.aria2.auto_start_managed,
+                    ManagedEngineKind::Motrix => cfg.motrix.auto_start_managed,
+                    ManagedEngineKind::Gopeed => cfg.gopeed.auto_start_managed,
+                };
+                if want && sidecars.is_installed(kind) {
+                    if sidecars.start_installed(kind, &cfg).await.is_ok() {
+                        started_any = true;
+                    }
+                }
+            }
+            if started_any {
+                let list = check_all_health(&cfg).await;
+                let managed = sidecars.statuses();
+                let mut st = state.write();
+                st.health = list;
+                st.managed_engines = managed;
+                st.version = st.version.wrapping_add(1);
+            }
+        });
+    }
+
+    pub async fn install_and_start_managed_engine(
+        &self,
+        backend: BackendKind,
+    ) -> AppResult<String> {
+        let Some(kind) = ManagedEngineKind::from_backend(backend) else {
+            return Err(core_model::SwiftPullError::InvalidInput(format!(
+                "{} 不支持内置托管",
+                backend.label()
+            )));
+        };
+        let mut cfg = self.config();
+        let msg = self.sidecars.install_and_start(kind, &cfg).await?;
+        match kind {
+            ManagedEngineKind::Aria2 => cfg.aria2.auto_start_managed = true,
+            ManagedEngineKind::Motrix => cfg.motrix.auto_start_managed = true,
+            ManagedEngineKind::Gopeed => cfg.gopeed.auto_start_managed = true,
+        }
+        let _ = self.config_store.save(&cfg);
+        let health = check_all_health(&cfg).await;
+        let managed = self.sidecars.statuses();
+        {
+            let mut st = self.state.write();
+            st.config = cfg;
+            st.health = health;
+            st.managed_engines = managed;
+            st.version = st.version.wrapping_add(1);
+        }
+        Ok(msg)
+    }
+
+    pub fn stop_managed_engine(&self, backend: BackendKind) -> AppResult<()> {
+        let Some(kind) = ManagedEngineKind::from_backend(backend) else {
+            return Ok(());
+        };
+        self.sidecars.stop(kind);
+        let mut cfg = self.config();
+        match kind {
+            ManagedEngineKind::Aria2 => cfg.aria2.auto_start_managed = false,
+            ManagedEngineKind::Motrix => cfg.motrix.auto_start_managed = false,
+            ManagedEngineKind::Gopeed => cfg.gopeed.auto_start_managed = false,
+        }
+        let _ = self.config_store.save(&cfg);
+        {
+            let mut st = self.state.write();
+            st.config = cfg;
+            st.managed_engines = self.sidecars.statuses();
+            st.version = st.version.wrapping_add(1);
+        }
+        self.refresh_health_async();
+        Ok(())
+    }
+
+    pub async fn install_and_start_all_managed_engines(&self) -> AppResult<String> {
+        let mut cfg = self.config();
+        let mut ok_labels = Vec::new();
+        let mut errs = Vec::new();
+        for kind in ManagedEngineKind::ALL {
+            match self.sidecars.install_and_start(kind, &cfg).await {
+                Ok(_) => {
+                    ok_labels.push(kind.label());
+                    match kind {
+                        ManagedEngineKind::Aria2 => cfg.aria2.auto_start_managed = true,
+                        ManagedEngineKind::Motrix => cfg.motrix.auto_start_managed = true,
+                        ManagedEngineKind::Gopeed => cfg.gopeed.auto_start_managed = true,
+                    }
+                }
+                Err(e) => errs.push(format!("{}: {e}", kind.label())),
+            }
+        }
+        let _ = self.config_store.save(&cfg);
+        let health = check_all_health(&cfg).await;
+        let managed = self.sidecars.statuses();
+        {
+            let mut st = self.state.write();
+            st.config = cfg;
+            st.health = health;
+            st.managed_engines = managed;
+            st.version = st.version.wrapping_add(1);
+        }
+        if errs.is_empty() {
+            Ok(format!("已全部启动: {}", ok_labels.join("、")))
+        } else if ok_labels.is_empty() {
+            Err(core_model::SwiftPullError::Backend {
+                backend: "Managed".to_string(),
+                message: errs.join(" | "),
+            })
+        } else {
+            Ok(format!(
+                "已启动: {}；失败: {}",
+                ok_labels.join("、"),
+                errs.join(" | ")
+            ))
+        }
+    }
+
+    pub async fn smart_resolve_async(
+        &self,
+        input: String,
+        extra_headers: HashMap<String, String>,
+    ) -> AppResult<ResolvedFile> {
+        let cfg = self.config();
+        parser::smart_resolve(
+            &input,
+            &extra_headers,
+            cfg.proxy_url.as_deref(),
+            &cfg.github_mirrors,
+        )
+        .await
+    }
+
+    pub fn save_quark_cookie(&self, cookie: &str) -> AppResult<()> {
+        let trimmed = cookie.trim().to_string();
+        if trimmed.is_empty() {
+            self.cookie_cache.write().remove(SECRET_QUARK_COOKIE);
+        } else {
+            self.cookie_cache
+                .write()
+                .insert(SECRET_QUARK_COOKIE.to_string(), trimmed.clone());
+        }
+        self.secrets.set(SECRET_QUARK_COOKIE, &trimmed)
+    }
+
+    pub fn load_quark_cookie(&self) -> String {
+        if let Some(v) = self.cookie_cache.read().get(SECRET_QUARK_COOKIE) {
+            if !v.trim().is_empty() {
+                return v.clone();
+            }
+        }
+        let loaded = self
+            .secrets
+            .get(SECRET_QUARK_COOKIE)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if !loaded.trim().is_empty() {
+            self.cookie_cache
+                .write()
+                .insert(SECRET_QUARK_COOKIE.to_string(), loaded.clone());
+        }
+        loaded
+    }
+
+    pub fn save_baidu_cookie(&self, cookie: &str) -> AppResult<()> {
+        let trimmed = cookie.trim().to_string();
+        if trimmed.is_empty() {
+            self.cookie_cache.write().remove(SECRET_BAIDU_COOKIE);
+        } else {
+            self.cookie_cache
+                .write()
+                .insert(SECRET_BAIDU_COOKIE.to_string(), trimmed.clone());
+        }
+        self.secrets.set(SECRET_BAIDU_COOKIE, &trimmed)
+    }
+
+    pub fn load_baidu_cookie(&self) -> String {
+        if let Some(v) = self.cookie_cache.read().get(SECRET_BAIDU_COOKIE) {
+            if !v.trim().is_empty() {
+                return v.clone();
+            }
+        }
+        let loaded = self
+            .secrets
+            .get(SECRET_BAIDU_COOKIE)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if !loaded.trim().is_empty() {
+            self.cookie_cache
+                .write()
+                .insert(SECRET_BAIDU_COOKIE.to_string(), loaded.clone());
+        }
+        loaded
+    }
+
+    pub async fn quark_list(&self, pdir_fid: String) -> AppResult<Vec<NetdiskEntry>> {
+        let cookie = self.load_quark_cookie();
+        let proxy = self.config().proxy_url;
+        parser::quark_list_files(&cookie, &pdir_fid, proxy.as_deref()).await
+    }
+
+    pub async fn quark_resolve(&self, fid: String) -> AppResult<ResolvedFile> {
+        let cookie = self.load_quark_cookie();
+        let proxy = self.config().proxy_url;
+        parser::quark_resolve_download(&cookie, &fid, proxy.as_deref()).await
+    }
+
+    pub async fn baidu_list(&self, dir: String) -> AppResult<Vec<NetdiskEntry>> {
+        let cookie = self.load_baidu_cookie();
+        let proxy = self.config().proxy_url;
+        parser::baidu_list_files(&cookie, &dir, proxy.as_deref()).await
+    }
+
+    pub async fn baidu_resolve(&self, fs_id: String) -> AppResult<ResolvedFile> {
+        let cookie = self.load_baidu_cookie();
+        let proxy = self.config().proxy_url;
+        parser::baidu_resolve_download(&cookie, &fs_id, proxy.as_deref()).await
+    }
+
+    pub async fn parse_share_link_async(
+        &self,
+        raw_text: String,
+        passcode: Option<String>,
+    ) -> AppResult<ShareParseResult> {
+        let optional_cookie = match parser::share::extract_share_url_and_pwd(&raw_text, passcode.as_deref()) {
+            Some((ShareProvider::Quark, _, _)) => {
+                let ck = self.load_quark_cookie();
+                if ck.is_empty() { None } else { Some(ck) }
+            }
+            Some((ShareProvider::Baidu, _, _)) => {
+                let ck = self.load_baidu_cookie();
+                if ck.is_empty() { None } else { Some(ck) }
+            }
+            _ => None,
+        };
+        let proxy = self.config().proxy_url;
+        parser::share::parse_share_link(
+            &raw_text,
+            passcode.as_deref(),
+            optional_cookie.as_deref(),
+            proxy.as_deref(),
+        )
+        .await
+    }
+
+    pub fn has_quark_cookie(&self) -> bool {
+        !self.load_quark_cookie().trim().is_empty()
+    }
+
+    pub fn has_baidu_cookie(&self) -> bool {
+        !self.load_baidu_cookie().trim().is_empty()
+    }
+
+    pub async fn qr_create_async(
+        &self,
+        provider: parser::qr_login::QrProvider,
+    ) -> AppResult<parser::qr_login::QrSession> {
+        let proxy = self.config().proxy_url;
+        match provider {
+            parser::qr_login::QrProvider::Quark => {
+                parser::qr_login::quark_qr_create(proxy.as_deref()).await
+            }
+            parser::qr_login::QrProvider::Baidu => {
+                parser::qr_login::baidu_qr_create(proxy.as_deref()).await
+            }
+        }
+    }
+
+    pub async fn qr_poll_async(
+        &self,
+        session: parser::qr_login::QrSession,
+    ) -> AppResult<parser::qr_login::QrPollState> {
+        let proxy = self.config().proxy_url;
+        let state = match session.provider {
+            parser::qr_login::QrProvider::Quark => {
+                parser::qr_login::quark_qr_poll(
+                    &session.token_or_sign,
+                    &session.request_id,
+                    proxy.as_deref(),
+                )
+                .await?
+            }
+            parser::qr_login::QrProvider::Baidu => {
+                parser::qr_login::baidu_qr_poll(&session.token_or_sign, proxy.as_deref()).await?
+            }
+        };
+        if let parser::qr_login::QrPollState::Confirmed { ref cookie, .. } = state {
+            match session.provider {
+                parser::qr_login::QrProvider::Quark => {
+                    let _ = self.save_quark_cookie(cookie);
+                }
+                parser::qr_login::QrProvider::Baidu => {
+                    let _ = self.save_baidu_cookie(cookie);
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    pub async fn resolve_share_item_async(&self, item: ShareFileItem) -> AppResult<ResolvedFile> {
+        let optional_cookie = match item.provider {
+            ShareProvider::Quark => {
+                let ck = self.load_quark_cookie();
+                if ck.is_empty() { None } else { Some(ck) }
+            }
+            ShareProvider::Baidu => {
+                let ck = self.load_baidu_cookie();
+                if ck.is_empty() { None } else { Some(ck) }
+            }
+            _ => None,
+        };
+        let proxy = self.config().proxy_url;
+        parser::share::resolve_share_item(&item, optional_cookie.as_deref(), proxy.as_deref()).await
+    }
+
+    pub fn shutdown(&self) {
+        self.pause_all();
+        self.sidecars.stop_all();
+        if let Some(h) = self.rpc_handle.write().take() {
+            h.stop();
+        }
+    }
+}
+
+impl RpcHost for AppController {
+    fn submit_request(&self, req: DownloadRequest) -> Result<TaskId, String> {
+        self.submit_task(req).map_err(|e| e.to_string())
+    }
+
+    fn list_tasks(&self) -> Vec<DownloadTask> {
+        self.snapshot().tasks
+    }
+
+    fn pause_task(&self, id: &TaskId) -> Result<(), String> {
+        self.pause_task(id).map_err(|e| e.to_string())
+    }
+
+    fn resume_task(&self, id: &TaskId) -> Result<(), String> {
+        self.resume_task(id).map_err(|e| e.to_string())
+    }
+
+    fn remove_task(&self, id: &TaskId) -> Result<(), String> {
+        self.remove_task(id, false).map_err(|e| e.to_string())
+    }
+
+    fn record_push_log(&self, entry: IncomingPushLog) {
+        let _ = self.storage.append_push_log(&entry);
+        let mut st = self.state.write();
+        st.push_logs.insert(0, entry);
+        if st.push_logs.len() > 100 {
+            st.push_logs.truncate(100);
+        }
+        st.version = st.version.wrapping_add(1);
+    }
+
+    fn default_save_dir(&self) -> std::path::PathBuf {
+        self.config().default_save_dir
+    }
+
+    fn default_threads(&self) -> u8 {
+        self.config().default_threads
+    }
+
+    fn default_backend(&self) -> BackendKind {
+        self.config().default_backend
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_config_adapts_existing_paused_tasks() {
+        let dir = std::env::temp_dir().join(format!("swp_app_cfg_{}", new_task_id()));
+        let cfg_store = ConfigStore::new(dir.join("config.toml"));
+        let secrets = SecretStore::new(
+            format!("SwiftPullTestApp-{}", new_task_id()),
+            dir.join("secrets.bin"),
+        );
+        let storage = Storage::open_in_memory().unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.rpc_enabled = false;
+        cfg.default_threads = 16;
+        cfg.proxy_url = Some("http://127.0.0.1:1".to_string());
+
+        let gh_url = "https://github.com/stablyai/orca/releases/download/v1.0.0/orca.exe";
+        let mut req = DownloadRequest::new(gh_url, dir.clone());
+        req.threads = 16;
+        req.proxy = Some("http://127.0.0.1:1".to_string());
+        let mut old_task = DownloadTask::from_request("old-gh-1".into(), req);
+        old_task.status = TaskStatus::Paused;
+        storage.upsert_task(&old_task).unwrap();
+
+        let ctrl = AppController::new_with_deps(storage.clone(), cfg_store, secrets, cfg.clone())
+            .unwrap();
+
+        cfg.default_threads = 128;
+        cfg.proxy_url = None;
+        cfg.github_mirrors = vec!["https://mirror.example/".to_string()];
+        ctrl.save_config(cfg).unwrap();
+
+        let snap_task = ctrl
+            .snapshot()
+            .tasks
+            .into_iter()
+            .find(|t| t.id == "old-gh-1")
+            .unwrap();
+        assert_eq!(snap_task.threads, 128);
+        assert_eq!(snap_task.proxy, None);
+        assert_eq!(
+            snap_task.mirror_urls,
+            vec![format!("https://mirror.example/{gh_url}")]
+        );
+
+        let db_task = storage.get_task(&"old-gh-1".to_string()).unwrap().unwrap();
+        assert_eq!(db_task.threads, 128);
+        assert_eq!(db_task.proxy, None);
+        assert_eq!(
+            db_task.mirror_urls,
+            vec![format!("https://mirror.example/{gh_url}")]
+        );
+
+        ctrl.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+}
