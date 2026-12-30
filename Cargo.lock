@@ -1554,6 +1554,7 @@ name = "engine-adapters"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "core-model",
  "parking_lot",
@@ -5122,6 +5123,7 @@ dependencies = [
 name = "parser"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "core-model",
  "engine-native",
  "qrcode",
