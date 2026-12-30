@@ -1332,51 +1332,103 @@ impl SwiftPullApp {
         }
     }
 
-    pub fn import_torrent_files(&mut self, cx: &mut Context<Self>) {
-        let Some(files) = rfd::FileDialog::new()
-            .add_filter("BT 种子 / Metalink", &["torrent", "metalink", "meta4"])
-            .pick_files()
-        else {
-            return;
-        };
-        if files.is_empty() {
-            return;
-        }
-        let cfg = self.controller.config();
-        let mut added = 0usize;
-        let mut last_err = None;
-        for path in files {
-            let path_str = path.to_string_lossy().into_owned();
-            let filename = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| core_model::infer_filename_from_url(&path_str));
-            let origin = if core_model::is_metalink_target(&path_str) {
-                SourceOrigin::Metalink
-            } else {
-                SourceOrigin::BitTorrent
+    pub fn import_torrent_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择 BT 种子 (.torrent) 或 Metalink 文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
             };
-            let mut req = DownloadRequest::new(path_str, cfg.default_save_dir.clone());
-            req.filename = Some(filename);
-            req.threads = cfg.default_threads;
-            req.backend = BackendKind::Aria2;
-            req.origin = origin;
-            match self.controller.submit_task(req) {
-                Ok(_) => added += 1,
-                Err(e) => last_err = Some(e.to_string()),
+            if paths.is_empty() {
+                return;
             }
-        }
-        self.snapshot = self.controller.snapshot();
-        if added > 0 {
-            self.switch_page(Page::Downloads, cx);
-            self.notify_msg(
-                format!("已导入 {added} 个种子/Metalink 任务（自动由内置 Aria2 调度）"),
-                false,
-                cx,
-            );
-        } else if let Some(err) = last_err {
-            self.notify_msg(format!("导入种子失败: {err}"), true, cx);
-        }
+            let files: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .is_some_and(|e| matches!(e.as_str(), "torrent" | "metalink" | "meta4"))
+                })
+                .collect();
+            let _ = this.update_in(cx, |app, _, cx| {
+                if files.is_empty() {
+                    app.notify_msg("请选择 .torrent / .metalink / .meta4 文件", true, cx);
+                    return;
+                }
+                let cfg = app.controller.config();
+                let mut added = 0usize;
+                let mut last_err = None;
+                for path in files {
+                    let path_str = path.to_string_lossy().into_owned();
+                    let filename = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| core_model::infer_filename_from_url(&path_str));
+                    let origin = if core_model::is_metalink_target(&path_str) {
+                        SourceOrigin::Metalink
+                    } else {
+                        SourceOrigin::BitTorrent
+                    };
+                    let mut req = DownloadRequest::new(path_str, cfg.default_save_dir.clone());
+                    req.filename = Some(filename);
+                    req.threads = cfg.default_threads;
+                    req.backend = BackendKind::Aria2;
+                    req.manual_backend = false;
+                    req.origin = origin;
+                    match app.controller.submit_task(req) {
+                        Ok(_) => added += 1,
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+                app.snapshot = app.controller.snapshot();
+                if added > 0 {
+                    app.switch_page(Page::Downloads, cx);
+                    app.notify_msg(
+                        format!("已导入 {added} 个种子/Metalink 任务（自动由内置 Aria2 调度）"),
+                        false,
+                        cx,
+                    );
+                } else if let Some(err) = last_err {
+                    app.notify_msg(format!("导入种子失败: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_folder_into_input(
+        &mut self,
+        target: Entity<InputState>,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let value = dir.to_string_lossy().into_owned();
+            let _ = cx.update(|window, cx| {
+                target.update(cx, |s, cx| {
+                    s.set_value(value, window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn filtered_tasks(&self, cx: &App) -> Vec<core_model::DownloadTask> {

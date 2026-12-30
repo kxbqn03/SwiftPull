@@ -1310,6 +1310,8 @@ impl AppController {
         let storage = self.storage.clone();
         let queue_notify = self.queue_notify.clone();
         self.rt.spawn(async move {
+            let mut miss_counts: std::collections::HashMap<TaskId, u32> =
+                std::collections::HashMap::new();
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -1340,7 +1342,7 @@ impl AppController {
                     }
                 }
 
-                let (cfg, targets): (AppConfig, Vec<(TaskId, BackendKind, String)>) = {
+                let (cfg, targets): (AppConfig, Vec<(TaskId, BackendKind, String, TaskStatus)>) = {
                     let st = state.read();
                     let list = st
                         .tasks
@@ -1355,18 +1357,24 @@ impl AppController {
                         .filter_map(|t| {
                             t.external_gid
                                 .clone()
-                                .map(|gid| (t.id.clone(), t.backend, gid))
+                                .map(|gid| (t.id.clone(), t.backend, gid, t.status))
                         })
                         .collect();
                     (st.config.clone(), list)
                 };
 
                 if targets.is_empty() {
+                    miss_counts.clear();
                     continue;
                 }
 
+                let active_ids: std::collections::HashSet<TaskId> =
+                    targets.iter().map(|(id, _, _, _)| id.clone()).collect();
+                miss_counts.retain(|id, _| active_ids.contains(id));
+
                 let mut updates = Vec::new();
-                for (task_id, backend, gid) in targets {
+                let mut errors: Vec<(TaskId, u32, String)> = Vec::new();
+                for (task_id, backend, gid, cur_status) in targets {
                     let prog_res = match backend {
                         BackendKind::Aria2 => {
                             Aria2Adapter::aria2(cfg.aria2.clone()).tell_status(&gid).await
@@ -1379,12 +1387,24 @@ impl AppController {
                         }
                         _ => continue,
                     };
-                    if let Ok(prog) = prog_res {
-                        updates.push((task_id, prog));
+                    match prog_res {
+                        Ok(prog) => {
+                            miss_counts.remove(&task_id);
+                            updates.push((task_id, prog));
+                        }
+                        Err(e) => {
+                            if cur_status == TaskStatus::Paused {
+                                miss_counts.remove(&task_id);
+                                continue;
+                            }
+                            let count = miss_counts.entry(task_id.clone()).or_insert(0);
+                            *count = count.saturating_add(1);
+                            errors.push((task_id, *count, e.to_string()));
+                        }
                     }
                 }
 
-                if updates.is_empty() {
+                if updates.is_empty() && errors.is_empty() {
                     continue;
                 }
 
@@ -1442,20 +1462,54 @@ impl AppController {
                             if prog.status == TaskStatus::Failed {
                                 t.error = prog.error;
                             } else if prog.is_metadata {
-                                t.error = Some(format!(
-                                    "正在连接 DHT / Tracker 获取磁力元数据（连接 {} / 做种 {}）...",
-                                    prog.active_threads, prog.num_seeders
-                                ));
+                                t.error = Some(if t.backend == BackendKind::Gopeed {
+                                    "Gopeed 正在通过 DHT / Tracker 获取磁力元数据（若长期无响应，建议改用智能路由 / Aria2）...".to_string()
+                                } else if prog.active_threads == 0 && prog.num_seeders == 0 {
+                                    "正在通过 DHT / 12 个 Tracker 寻找做种节点（当前 0 连接，冷门资源可能无源）...".to_string()
+                                } else {
+                                    format!(
+                                        "正在连接 DHT / Tracker 获取磁力元数据（连接 {} / 做种 {}）...",
+                                        prog.active_threads, prog.num_seeders
+                                    )
+                                });
                             } else if t.error.as_deref().is_some_and(|e| {
                                 e.starts_with("已推送到 ")
                                     || e.starts_with("已获取 BT 元数据")
                                     || e.starts_with("正在连接 DHT")
+                                    || e.starts_with("正在通过 DHT / 12 个 Tracker")
+                                    || e.starts_with("Gopeed 正在通过 DHT")
+                                    || e.starts_with("正在重连外部引擎")
                             }) {
                                 t.error = None;
                             }
                             t.updated_at = now;
                             persist_list.push(t.clone());
                             changed = true;
+                        }
+                    }
+                    for (task_id, count, err_msg) in errors {
+                        if let Some(t) = st.tasks.get_mut(&task_id) {
+                            let lower = err_msg.to_ascii_lowercase();
+                            let missing = lower.contains("not found")
+                                || lower.contains("gid")
+                                || lower.contains("404");
+                            if missing || count >= 5 {
+                                t.status = TaskStatus::Failed;
+                                t.speed_bps = 0;
+                                t.active_threads = 0;
+                                t.error = Some(format!(
+                                    "外部引擎中未找到该任务或引擎已重启（{err_msg}），请点击重试"
+                                ));
+                                t.updated_at = now;
+                                miss_counts.remove(&task_id);
+                                persist_list.push(t.clone());
+                                changed = true;
+                                wake_queue = true;
+                            } else if count >= 2 {
+                                t.error = Some(format!("正在重连外部引擎状态 ({count}/5)..."));
+                                t.updated_at = now;
+                                changed = true;
+                            }
                         }
                     }
                     if changed {

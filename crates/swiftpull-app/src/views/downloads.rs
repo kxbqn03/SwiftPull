@@ -1,8 +1,8 @@
 use crate::app::{Page, SwiftPullApp, TaskFilter};
 use crate::theme_glass;
 use core_model::{
-    DownloadTask, GlassMaterial, SegmentStatus, TaskStatus, format_bytes, format_eta,
-    format_speed,
+    DownloadTask, GlassMaterial, SegmentStatus, SourceOrigin, TaskCategory, TaskStatus,
+    format_bytes, format_eta, format_speed,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -96,8 +96,8 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                         .small()
                                         .icon(IconName::Magnet)
                                         .label("导入种子")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.import_torrent_files(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.import_torrent_files(window, cx);
                                         })),
                                 )
                                 .child(
@@ -617,7 +617,13 @@ fn render_task_card(
                                 })
                                 .child(size_text)
                                 .when(task.active_threads > 0, |el| {
-                                    el.child(format!("{}/{} 线程", task.active_threads, task.threads))
+                                    let is_bt = task.origin == SourceOrigin::BitTorrent
+                                        || task.category == TaskCategory::Torrent;
+                                    el.child(if is_bt {
+                                        format!("{} 连接", task.active_threads)
+                                    } else {
+                                        format!("{}/{} 线程", task.active_threads, task.threads)
+                                    })
                                 })
                                 .when(!folder_hint.is_empty(), |el| el.child(folder_hint))
                                 .when(!task.mirror_urls.is_empty(), |el| {
@@ -650,7 +656,7 @@ fn render_task_card(
                                 .when_some(task.error.clone(), |el, msg| {
                                     el.child(
                                         div()
-                                            .max_w(px(340.))
+                                            .max_w(px(440.))
                                             .truncate()
                                             .text_color(if status == TaskStatus::Failed {
                                                 cx.theme().danger

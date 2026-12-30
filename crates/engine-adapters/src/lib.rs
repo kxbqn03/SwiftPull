@@ -406,19 +406,30 @@ impl GopeedAdapter {
 
     pub async fn dispatch(&self, req: &DownloadRequest) -> AppResult<DispatchResult> {
         let client = http_client()?;
+        let is_bt =
+            core_model::is_magnet_url(&req.url) || core_model::is_torrent_target(&req.url);
+        let req_extra = if is_bt {
+            let trackers: Vec<&str> = sidecar::DEFAULT_BT_TRACKERS.split(',').collect();
+            json!({ "trackers": trackers })
+        } else {
+            json!({ "header": req.headers })
+        };
+        let opt_extra = if is_bt {
+            json!({})
+        } else {
+            json!({
+                "connections": req.threads.clamp(1, core_model::MAX_THREADS),
+            })
+        };
         let payload = json!({
             "req": {
                 "url": req.url,
-                "extra": {
-                    "header": req.headers,
-                }
+                "extra": req_extra,
             },
             "opt": {
                 "name": req.filename.clone().unwrap_or_default(),
                 "path": req.save_dir.to_string_lossy().into_owned(),
-                "extra": {
-                    "connections": req.threads.clamp(1, core_model::MAX_THREADS),
-                }
+                "extra": opt_extra,
             }
         });
         let resp = self
@@ -481,47 +492,7 @@ impl GopeedAdapter {
             });
         }
         let data = val.get("data").unwrap_or(&Value::Null);
-        let status = match data.get("status").and_then(Value::as_str).unwrap_or("") {
-            "running" => TaskStatus::Downloading,
-            "ready" | "wait" => TaskStatus::Queued,
-            "pause" => TaskStatus::Paused,
-            "done" => TaskStatus::Completed,
-            "error" => TaskStatus::Failed,
-            _ => TaskStatus::Downloading,
-        };
-        let total_bytes = data
-            .pointer("/meta/res/size")
-            .and_then(Value::as_u64)
-            .filter(|&n| n > 0);
-        let downloaded_bytes = data
-            .pointer("/progress/downloaded")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let speed_bps = data
-            .pointer("/progress/speed")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let error = if status == TaskStatus::Failed {
-            data.get("err")
-                .or_else(|| data.get("error"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        } else {
-            None
-        };
-        Ok(ExternalTaskProgress {
-            status,
-            total_bytes,
-            downloaded_bytes,
-            speed_bps,
-            active_threads: if status == TaskStatus::Downloading { 1 } else { 0 },
-            error,
-            followed_by: None,
-            bittorrent_name: None,
-            is_metadata: false,
-            num_seeders: 0,
-        })
+        Ok(parse_gopeed_task(data))
     }
 
     pub async fn pause(&self, id: &str) -> AppResult<()> {
@@ -561,6 +532,89 @@ impl GopeedAdapter {
                 message: e.to_string(),
             })?;
         Ok(())
+    }
+}
+
+pub fn parse_gopeed_task(data: &Value) -> ExternalTaskProgress {
+    let protocol = data.get("protocol").and_then(Value::as_str).unwrap_or("");
+    let is_bt = protocol.eq_ignore_ascii_case("bt");
+    let needs_prep = data
+        .get("needsPreparation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status = match data.get("status").and_then(Value::as_str).unwrap_or("") {
+        "running" => TaskStatus::Downloading,
+        "ready" | "wait" => TaskStatus::Queued,
+        "pause" => TaskStatus::Paused,
+        "done" => TaskStatus::Completed,
+        "error" => TaskStatus::Failed,
+        _ => TaskStatus::Downloading,
+    };
+    let total_bytes = data
+        .pointer("/meta/res/size")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            data.pointer("/meta/res/files")
+                .and_then(Value::as_array)
+                .map(|files| {
+                    files
+                        .iter()
+                        .filter_map(|f| f.get("size").and_then(Value::as_u64))
+                        .sum::<u64>()
+                })
+                .filter(|&sum| sum > 0)
+        });
+    let downloaded_bytes = data
+        .pointer("/progress/downloaded")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let speed_bps = data
+        .pointer("/progress/speed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let is_metadata = is_bt && (needs_prep || total_bytes.is_none());
+    let bittorrent_name = data
+        .pointer("/meta/res/name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            data.get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !(s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                })
+                .map(ToOwned::to_owned)
+        });
+    let error = if status == TaskStatus::Failed {
+        data.get("err")
+            .or_else(|| data.get("error"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    ExternalTaskProgress {
+        status,
+        total_bytes,
+        downloaded_bytes,
+        speed_bps,
+        active_threads: if is_bt {
+            0
+        } else if status == TaskStatus::Downloading {
+            1
+        } else {
+            0
+        },
+        error,
+        followed_by: None,
+        bittorrent_name,
+        is_metadata,
+        num_seeders: 0,
     }
 }
 
@@ -1161,5 +1215,54 @@ mod tests {
         assert!(prog.is_metadata);
         assert_eq!(prog.active_threads, 3);
         assert_eq!(prog.num_seeders, 2);
+    }
+
+    #[test]
+    fn gopeed_bt_metadata_and_progress_parsing() {
+        let preparing = json!({
+            "id": "sNFGlZUDNr4LMIdYf_Gh1",
+            "protocol": "bt",
+            "meta": {
+                "req": { "url": "magnet:?xt=urn:btih:d05fede5d825a395be3d4fa5ad27d4e5d9dd2a8d", "extra": { "header": {} } },
+                "res": null,
+                "opts": { "name": "", "path": "D:\\DL", "selectFiles": [], "extra": null }
+            },
+            "status": "running",
+            "progress": { "used": 0, "speed": 0, "downloaded": 0, "uploadSpeed": 0, "uploaded": 0 },
+            "needsPreparation": true,
+            "name": "d05fede5d825a395be3d4fa5ad27d4e5d9dd2a8d"
+        });
+        let p1 = parse_gopeed_task(&preparing);
+        assert_eq!(p1.status, TaskStatus::Downloading);
+        assert!(p1.is_metadata);
+        assert_eq!(p1.total_bytes, None);
+        assert_eq!(p1.active_threads, 0);
+        assert_eq!(p1.bittorrent_name, None);
+
+        let resolved = json!({
+            "id": "sNFGlZUDNr4LMIdYf_Gh1",
+            "protocol": "bt",
+            "meta": {
+                "res": {
+                    "name": "Ubuntu-24.04-ISO",
+                    "files": [
+                        { "name": "ubuntu.iso", "size": 2000 },
+                        { "name": "SHA256SUMS", "size": 500 }
+                    ]
+                }
+            },
+            "status": "running",
+            "progress": { "speed": 1024, "downloaded": 500 },
+            "needsPreparation": false,
+            "name": "d05fede5d825a395be3d4fa5ad27d4e5d9dd2a8d"
+        });
+        let p2 = parse_gopeed_task(&resolved);
+        assert_eq!(p2.status, TaskStatus::Downloading);
+        assert!(!p2.is_metadata);
+        assert_eq!(p2.total_bytes, Some(2500));
+        assert_eq!(p2.downloaded_bytes, 500);
+        assert_eq!(p2.speed_bps, 1024);
+        assert_eq!(p2.active_threads, 0);
+        assert_eq!(p2.bittorrent_name.as_deref(), Some("Ubuntu-24.04-ISO"));
     }
 }

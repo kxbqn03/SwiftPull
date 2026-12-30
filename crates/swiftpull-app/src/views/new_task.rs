@@ -55,8 +55,8 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                 .outline()
                                 .icon(IconName::FolderOpen)
                                 .label("导入 .torrent")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.import_torrent_files(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_torrent_files(window, cx);
                                 })),
                         ),
                 )
@@ -110,15 +110,13 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                                 .outline()
                                                 .icon(IconName::FolderOpen)
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                                        this.save_dir_input.update(cx, |s, cx| {
-                                                            s.set_value(
-                                                                dir.to_string_lossy().into_owned(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
+                                                    let target = this.save_dir_input.clone();
+                                                    this.pick_folder_into_input(
+                                                        target,
+                                                        "选择下载保存目录",
+                                                        window,
+                                                        cx,
+                                                    );
                                                 })),
                                         ),
                                 ),

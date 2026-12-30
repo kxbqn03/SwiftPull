@@ -303,15 +303,13 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                 .icon(IconName::FolderOpen)
                                 .label("浏览")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        this.cfg_save_dir_input.update(cx, |s, cx| {
-                                            s.set_value(
-                                                dir.to_string_lossy().into_owned(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }
+                                    let target = this.cfg_save_dir_input.clone();
+                                    this.pick_folder_into_input(
+                                        target,
+                                        "选择默认保存目录",
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         ),
                 )
