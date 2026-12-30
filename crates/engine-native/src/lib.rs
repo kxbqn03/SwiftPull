@@ -1,3 +1,5 @@
+pub mod hls;
+
 use base64::Engine as _;
 use chrono::Utc;
 use core_model::{
@@ -128,6 +130,8 @@ pub struct NativeEngine {
     on_update: TaskUpdateCallback,
     global_limit_bps: Arc<AtomicU64>,
     limiter: Arc<RateLimiter>,
+    staging_dir: Arc<Mutex<Option<PathBuf>>>,
+    bind_interface: Arc<Mutex<Option<String>>>,
     handles: Arc<Mutex<HashMap<TaskId, ActiveTaskHandle>>>,
 }
 
@@ -140,6 +144,8 @@ impl NativeEngine {
             on_update,
             global_limit_bps,
             limiter,
+            staging_dir: Arc::new(Mutex::new(None)),
+            bind_interface: Arc::new(Mutex::new(None)),
             handles: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -147,6 +153,14 @@ impl NativeEngine {
     pub fn set_speed_limit_kbps(&self, kbps: u64) {
         self.global_limit_bps
             .store(kbps.saturating_mul(1024), Ordering::Relaxed);
+    }
+
+    pub fn set_staging_dir(&self, dir: Option<PathBuf>) {
+        *self.staging_dir.lock() = dir.filter(|p| !p.as_os_str().is_empty());
+    }
+
+    pub fn set_bind_interface(&self, iface: Option<String>) {
+        *self.bind_interface.lock() = iface.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     }
 
     pub fn is_running(&self, task_id: &TaskId) -> bool {
@@ -317,11 +331,82 @@ impl NativeEngine {
                     detect_configured_windows_proxy()
                 }
             });
-        let routes = build_routes(&task.url, &task.mirror_urls, effective_proxy.as_deref())?;
+        let bind_ip = self.bind_interface.lock().clone();
+        let routes = build_routes_with_bind(
+            &task.url,
+            &task.mirror_urls,
+            effective_proxy.as_deref(),
+            bind_ip.as_deref(),
+        )?;
+
+        if core_model::is_m3u8_url(&task.url) {
+            fs::create_dir_all(&task.save_dir).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+            let mut out_name = task.filename.clone();
+            if out_name.to_ascii_lowercase().ends_with(".m3u8") {
+                out_name = format!("{}.ts", &out_name[..out_name.len() - 5]);
+                task.filename = out_name.clone();
+            }
+            let staging_opt = self.staging_dir.lock().clone();
+            let work_path = match &staging_opt {
+                Some(sd) => {
+                    fs::create_dir_all(sd).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+                    sd.join(format!("{}.m3u8.swp", task.id))
+                }
+                None => task.part_path(),
+            };
+            task.status = TaskStatus::Downloading;
+            task.updated_at = Utc::now();
+            (self.on_update)(task);
+            let on_upd = self.on_update.clone();
+            let snapshot_task = Arc::new(Mutex::new(task.clone()));
+            let client = routes[0].client.clone();
+            let total_written = hls::download_m3u8_stream(
+                &client,
+                &task.url,
+                &header_map,
+                &work_path,
+                task.threads.clamp(1, 32) as usize,
+                &cancel,
+                move |bytes, done, total, speed| {
+                    let mut st = snapshot_task.lock();
+                    st.downloaded_bytes = bytes;
+                    st.speed_bps = speed;
+                    st.disk_write_bps = speed;
+                    st.peak_speed_bps = st.peak_speed_bps.max(speed);
+                    st.error = Some(format!("HLS 分片合并进度: {done}/{total}"));
+                    st.updated_at = Utc::now();
+                    (on_upd)(&st);
+                },
+            )
+            .await?;
+            task.downloaded_bytes = total_written;
+            task.total_bytes = Some(total_written);
+            task.error = None;
+            let final_path = deduplicate_path(task.save_dir.join(&task.filename));
+            if let Some(name) = final_path.file_name() {
+                task.filename = name.to_string_lossy().into_owned();
+            }
+            move_file_cross_volume(&work_path, &final_path)?;
+            return Ok(());
+        }
 
         let (winning_idx, probe) = probe_routes(&routes, &header_map, &cancel).await?;
 
-        let had_part = task.part_path().exists();
+        let staging_opt = self.staging_dir.lock().clone();
+        let part_path = match &staging_opt {
+            Some(sd) => {
+                fs::create_dir_all(sd).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+                let staged = sd.join(format!("{}.swp", task.id));
+                if task.part_path().exists() && !staged.exists() {
+                    task.part_path()
+                } else {
+                    staged
+                }
+            }
+            None => task.part_path(),
+        };
+
+        let had_part = part_path.exists();
         if let Some(cd_name) = probe.filename {
             if !had_part && (task.filename.is_empty() || task.filename.starts_with("download_")) {
                 task.filename = cd_name;
@@ -330,11 +415,26 @@ impl NativeEngine {
 
         fs::create_dir_all(&task.save_dir).map_err(|e| SwiftPullError::Io(e.to_string()))?;
 
+        // Disk space pre-check before allocating a brand new file
+        if !had_part {
+            if let Some(need) = probe.total_bytes {
+                if let Some(free) = core_model::check_disk_free_bytes(&task.save_dir) {
+                    if need.saturating_add(32 * 1024 * 1024) > free {
+                        return Err(SwiftPullError::Io(format!(
+                            "目标磁盘剩余空间不足（需要 {}，当前可用 {}），请更换保存目录",
+                            core_model::format_bytes(need),
+                            core_model::format_bytes(free)
+                        )));
+                    }
+                }
+            }
+        }
+
         let can_resume = had_part
             && probe.range_supported
             && probe.total_bytes.is_some()
             && !task.segments.is_empty()
-            && fs::metadata(task.part_path())
+            && fs::metadata(&part_path)
                 .map(|m| m.len() == probe.total_bytes.unwrap_or(0))
                 .unwrap_or(false)
             && match (&task.etag, &probe.etag) {
@@ -355,7 +455,6 @@ impl NativeEngine {
         let _ = self.storage.upsert_task(task);
         (self.on_update)(task);
 
-        let part_path = task.part_path();
         if probe.range_supported {
             if let Some(total_bytes) = probe.total_bytes {
                 if total_bytes == 0 {
@@ -418,7 +517,7 @@ impl NativeEngine {
         if let Some(name) = final_path.file_name() {
             task.filename = name.to_string_lossy().into_owned();
         }
-        fs::rename(&part_path, &final_path).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+        move_file_cross_volume(&part_path, &final_path)?;
         Ok(())
     }
 
@@ -1179,7 +1278,16 @@ pub fn build_routes(
     mirror_urls: &[String],
     proxy_url: Option<&str>,
 ) -> AppResult<Vec<RouteEndpoint>> {
-    let direct_client = build_range_http_client(None)?;
+    build_routes_with_bind(primary_url, mirror_urls, proxy_url, None)
+}
+
+pub fn build_routes_with_bind(
+    primary_url: &str,
+    mirror_urls: &[String],
+    proxy_url: Option<&str>,
+    bind_ip: Option<&str>,
+) -> AppResult<Vec<RouteEndpoint>> {
+    let direct_client = build_range_http_client_with_bind(None, bind_ip)?;
     let is_loopback = primary_url.contains("://127.0.0.1")
         || primary_url.contains("://localhost")
         || primary_url.contains("://[::1]");
@@ -1191,7 +1299,7 @@ pub fn build_routes(
     let mut routes = Vec::new();
 
     if let Some(p) = proxy_clean {
-        let proxy_client = build_range_http_client(Some(p))?;
+        let proxy_client = build_range_http_client_with_bind(Some(p), bind_ip)?;
         routes.push(RouteEndpoint {
             url: primary_url.to_string(),
             client: proxy_client,
@@ -1334,14 +1442,25 @@ pub struct ProbeResult {
 }
 
 pub fn build_http_client(proxy_url: Option<&str>) -> AppResult<Client> {
-    build_client_inner(proxy_url, false)
+    build_client_inner(proxy_url, false, None)
 }
 
 pub fn build_range_http_client(proxy_url: Option<&str>) -> AppResult<Client> {
-    build_client_inner(proxy_url, true)
+    build_client_inner(proxy_url, true, None)
 }
 
-fn build_client_inner(proxy_url: Option<&str>, http1_only: bool) -> AppResult<Client> {
+pub fn build_range_http_client_with_bind(
+    proxy_url: Option<&str>,
+    bind_ip: Option<&str>,
+) -> AppResult<Client> {
+    build_client_inner(proxy_url, true, bind_ip)
+}
+
+fn build_client_inner(
+    proxy_url: Option<&str>,
+    http1_only: bool,
+    bind_ip: Option<&str>,
+) -> AppResult<Client> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -1350,6 +1469,11 @@ fn build_client_inner(proxy_url: Option<&str>, http1_only: bool) -> AppResult<Cl
         // Force HTTP/1.1 so concurrent Range workers open independent TCP sockets
         // instead of multiplexing onto a single HTTP/2 connection.
         builder = builder.http1_only();
+    }
+    if let Some(ip_str) = bind_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+            builder = builder.local_address(ip);
+        }
     }
     if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy = Proxy::all(p).map_err(|e| SwiftPullError::InvalidInput(e.to_string()))?;
@@ -1647,6 +1771,36 @@ fn verify_file(
         }
     }
     Ok(())
+}
+
+fn move_file_cross_volume(src: &Path, dst: &Path) -> AppResult<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+pub fn compute_local_file_sha256(path: &Path) -> AppResult<String> {
+    let mut file = File::open(path).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut hasher = Sha256::new();
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| SwiftPullError::Io(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn deduplicate_path(path: PathBuf) -> PathBuf {

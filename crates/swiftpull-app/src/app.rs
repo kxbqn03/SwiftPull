@@ -1,9 +1,13 @@
+use crate::mini_widget::MiniWidgetView;
 use crate::theme_glass;
+use crate::tray_win::TrayCommand;
 use crate::views;
 use app_service::{AppController, AppSnapshot};
 use core_model::{
-    AppConfig, BackendKind, DownloadRequest, GlassMaterial, NetdiskEntry, ResolvedFile,
-    ShareFileItem, ShareParseResult, SourceOrigin, TaskId, TaskStatus, format_speed,
+    AppConfig, BackendKind, BtFileItem, BtPeerInfo, DownloadRequest, GlassMaterial,
+    MediaProbeResult, NetdiskEntry, PostQueueAction, ResolvedFile, ShareFileItem, ShareParseResult,
+    SiteProxyMode, SiteRule, SniffedResource, SourceOrigin, TaskId, TaskStatus,
+    TorrentSearchResult, format_speed, new_task_id,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,6 +19,7 @@ use gpui_kit::*;
 use parser::qr_login::{QrPollState, QrProvider, QrSession};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,8 +28,10 @@ pub enum Page {
     Downloads,
     NewTask,
     Netdisk,
+    MediaHub,
     Engines,
     LinkSwift,
+    Stats,
     Settings,
 }
 
@@ -34,22 +41,34 @@ impl Page {
             Page::Downloads => "下载任务",
             Page::NewTask => "新建与智能解析",
             Page::Netdisk => "网盘解析中心",
+            Page::MediaHub => "媒体与嗅探中心",
             Page::Engines => "外部引擎管理",
-            Page::LinkSwift => "LinkSwift 接入中心",
+            Page::LinkSwift => "接入与生态中心",
+            Page::Stats => "数据统计仪表盘",
             Page::Settings => "系统设置",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Page::Downloads => "支持 HTTP/HTTPS、BT 种子 / 磁力、Metalink、FTP/SFTP、迅雷链接与五大网盘全协议下载",
+            Page::Downloads => "支持 HTTP/HTTPS、HLS m3u8、BT/磁力、HuggingFace、网盘与 Steam 双轨实时遥测",
             Page::NewTask => "支持直链、magnet: 磁力、.torrent 种子、Metalink、FTP/SFTP、thunder://、GitHub 加速与 LinkSwift 命令",
             Page::Netdisk => "支持免登录解析 123云盘 / 夸克 / 天翼 / 蓝奏云 / 百度 分享链接，也可导入自有 Cookie 浏览网盘",
+            Page::MediaHub => "内置 yt-dlp 全平台视频音频解析、网页批量资源嗅探、BT 公共搜源与 RSS 自动追更",
             Page::Engines => "统一管理与调度 Aria2 / Motrix / Gopeed / IDM 外部下载器",
-            Page::LinkSwift => "内置兼容 Aria2 JSON-RPC、Gopeed REST 与 LinkSwift IDM 桥接协议",
-            Page::Settings => "配置默认目录、并发线程、代理加速、限速与 RPC 服务",
+            Page::LinkSwift => "内置 Aria2 / Gopeed / LinkSwift IDM / MCP AI 协议、Chrome/Edge 扩展与手机扫码投递",
+            Page::Stats => "本地累计流量、峰值速率、分引擎与文件类型占比及自定义计划队列一览",
+            Page::Settings => "配置托盘/防休眠/游戏降速/SSD 缓存/100+ Tracker/站点规则/WebDAV 与在线更新",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaHubTab {
+    Video,
+    Sniffer,
+    TorrentSearch,
+    Rss,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +108,30 @@ pub struct SwiftPullApp {
     pub page_anim_seq: u64,
     pub toast_anim_seq: u64,
 
-    // Downloads view inputs
+    // Downloads view inputs & task detail drawer
     pub search_input: Entity<InputState>,
     pub omni_input: Entity<InputState>,
+    pub selected_task_id: Option<TaskId>,
+    pub detail_replace_url_input: Entity<InputState>,
+    pub detail_bt_files: Vec<BtFileItem>,
+    pub detail_bt_peers: Vec<BtPeerInfo>,
+    pub detail_sha256: Option<String>,
+    pub delete_with_files: bool,
+
+    // Media Hub / Sniffer / BT Search / RSS state
+    pub media_tab: MediaHubTab,
+    pub media_url_input: Entity<InputState>,
+    pub media_probe: Option<MediaProbeResult>,
+    pub media_loading: bool,
+    pub media_embed_subs: bool,
+    pub sniff_url_input: Entity<InputState>,
+    pub sniffed_items: Vec<SniffedResource>,
+    pub sniff_loading: bool,
+    pub bt_search_input: Entity<InputState>,
+    pub bt_search_results: Vec<TorrentSearchResult>,
+    pub bt_search_loading: bool,
+    pub rss_url_input: Entity<InputState>,
+    pub rss_keyword_input: Entity<InputState>,
 
     // New Task / Smart Parse view state
     pub url_input: Entity<InputState>,
@@ -157,11 +197,34 @@ pub struct SwiftPullApp {
     pub cfg_rpc_port_input: Entity<InputState>,
     pub cfg_rpc_secret_input: Entity<InputState>,
     pub cfg_github_mirrors_input: Entity<InputState>,
+    pub cfg_staging_dir_input: Entity<InputState>,
+    pub cfg_game_limit_input: Entity<InputState>,
+    pub cfg_webhook_input: Entity<InputState>,
+    pub cfg_post_cmd_input: Entity<InputState>,
+    pub cfg_bind_iface_input: Entity<InputState>,
+    pub cfg_drop_pin_input: Entity<InputState>,
+    pub cfg_webdav_url_input: Entity<InputState>,
+    pub cfg_webdav_user_input: Entity<InputState>,
+    pub cfg_webdav_pass_input: Entity<InputState>,
+    pub cfg_rule_domain_input: Entity<InputState>,
+    pub cfg_rule_dir_input: Entity<InputState>,
     pub cfg_rpc_enabled: bool,
     pub cfg_auto_update: bool,
     pub cfg_smart_routing: bool,
     pub cfg_auto_categorize: bool,
     pub cfg_auto_failover: bool,
+    pub cfg_minimize_to_tray: bool,
+    pub cfg_auto_launch: bool,
+    pub cfg_prevent_sleep: bool,
+    pub cfg_clipboard_monitor: bool,
+    pub cfg_auto_game_mode: bool,
+    pub cfg_auto_extract: bool,
+    pub cfg_delete_archive: bool,
+    pub cfg_remote_drop: bool,
+    pub cfg_webdav_enabled: bool,
+    pub cfg_post_queue_action: PostQueueAction,
+    pub tracker_syncing: bool,
+    pub last_clipboard_seen: String,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -169,6 +232,7 @@ pub struct SwiftPullApp {
 impl SwiftPullApp {
     pub fn new(
         controller: Arc<AppController>,
+        tray_rx: Receiver<TrayCommand>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -309,19 +373,96 @@ impl SwiftPullApp {
         let cfg_github_mirrors_input = cx.new(|cx| {
             InputState::new(window, cx).default_value(cfg.github_mirrors.join(", "))
         });
+        let detail_replace_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("粘贴新直链，保留本地 .swp 已下进度续传...")
+        });
+        let media_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("粘贴 B站 / YouTube / 抖音 / Vimeo 等视频链接...")
+        });
+        let sniff_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("粘贴任意网页地址，批量嗅探全部可下载文件与磁力...")
+        });
+        let bt_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入关键词搜索公共 BT 种子索引（如 Ubuntu 24.04）...")
+        });
+        let rss_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("RSS / Atom 订阅链接...")
+        });
+        let rss_keyword_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("正则关键字过滤（可选）")
+        });
+        let cfg_staging_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空直接写入保存目录")
+                .default_value(
+                    cfg.staging_dir
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+        });
+        let cfg_game_limit_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(cfg.game_mode_limit_kbps.to_string())
+        });
+        let cfg_webhook_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选 Webhook 通知 URL")
+                .default_value(cfg.webhook_url.clone().unwrap_or_default())
+        });
+        let cfg_post_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如: echo {file}")
+                .default_value(cfg.post_download_cmd.clone().unwrap_or_default())
+        });
+        let cfg_bind_iface_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 192.168.1.100（留空自动）")
+                .default_value(cfg.bind_interface.clone().unwrap_or_default())
+        });
+        let cfg_drop_pin_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(cfg.remote_drop_pin.clone())
+        });
+        let cfg_webdav_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 http://192.168.1.2:5244/dav/Downloads")
+                .default_value(cfg.webdav.base_url.clone())
+        });
+        let cfg_webdav_user_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("WebDAV 用户名")
+                .default_value(cfg.webdav.username.clone())
+        });
+        let cfg_webdav_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("WebDAV 密码")
+                .default_value(cfg.webdav.password.clone())
+        });
+        let cfg_rule_domain_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 *.quark.cn")
+        });
+        let cfg_rule_dir_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选专属保存目录")
+        });
 
         let search_sub = cx.observe(&search_input, |_, _, cx| cx.notify());
 
-        // Start 250ms polling task on GPUI's executor to sync AppSnapshot from the Tokio controller.
+        // Start 250ms polling task on GPUI's executor to sync AppSnapshot, System Tray commands, and Clipboard Monitor.
         let ctrl_poll = controller.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let mut last_ver = 0u64;
+            let mut ticks = 0u64;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
+                ticks = ticks.wrapping_add(1);
+                let mut tray_cmds = Vec::new();
+                while let Ok(cmd) = tray_rx.try_recv() {
+                    tray_cmds.push(cmd);
+                }
                 let cur_ver = ctrl_poll.snapshot_version();
-                let updated = this.update(cx, |app, cx| {
+                let updated = this.update_in(cx, |app, window, cx| {
                     let mut dirty = false;
                     if cur_ver != last_ver {
                         last_ver = cur_ver;
@@ -332,6 +473,64 @@ impl SwiftPullApp {
                         if Instant::now() >= t.expires_at {
                             app.toast = None;
                             dirty = true;
+                        }
+                    }
+                    for cmd in tray_cmds {
+                        dirty = true;
+                        match cmd {
+                            TrayCommand::ShowMain => {
+                                crate::tray_win::restore_main_window();
+                            }
+                            TrayCommand::ToggleMiniWidget => {
+                                app.open_mini_widget(cx);
+                            }
+                            TrayCommand::ResumeAll => {
+                                app.controller.resume_all();
+                                app.snapshot = app.controller.snapshot();
+                                app.notify_msg("已从托盘恢复全部任务", false, cx);
+                            }
+                            TrayCommand::PauseAll => {
+                                app.controller.pause_all();
+                                app.snapshot = app.controller.snapshot();
+                                app.notify_msg("已从托盘暂停全部任务", false, cx);
+                            }
+                            TrayCommand::ToggleGameMode => {
+                                let on = !app.snapshot.game_mode_active;
+                                let lim = if on {
+                                    app.controller.config().game_mode_limit_kbps
+                                } else {
+                                    0
+                                };
+                                let _ = app.controller.set_speed_limit_quick(lim, on);
+                                app.snapshot = app.controller.snapshot();
+                            }
+                            TrayCommand::Quit => {
+                                app.controller.shutdown();
+                                cx.quit();
+                            }
+                        }
+                    }
+                    if app.cfg_clipboard_monitor && ticks % 4 == 0 {
+                        if let Ok(txt) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                            let trimmed = txt.trim().to_string();
+                            if !trimmed.is_empty() && trimmed != app.last_clipboard_seen {
+                                app.last_clipboard_seen = trimmed.clone();
+                                let looks_like_link = trimmed.starts_with("http://")
+                                    || trimmed.starts_with("https://")
+                                    || trimmed.starts_with("magnet:?")
+                                    || trimmed.starts_with("thunder://")
+                                    || parser::share::is_netdisk_share_url(&trimmed);
+                                if looks_like_link {
+                                    app.omni_input
+                                        .update(cx, |s, cx| s.set_value(trimmed.clone(), window, cx));
+                                    app.notify_msg(
+                                        "剪贴板捕获新下载链接，已填入顶部智能下载栏",
+                                        false,
+                                        cx,
+                                    );
+                                    dirty = true;
+                                }
+                            }
                         }
                     }
                     if dirty {
@@ -352,8 +551,10 @@ impl SwiftPullApp {
         {
             Some("new") => Page::NewTask,
             Some("netdisk") => Page::Netdisk,
+            Some("media") => Page::MediaHub,
             Some("engines") => Page::Engines,
             Some("linkswift") => Page::LinkSwift,
+            Some("stats") => Page::Stats,
             Some("settings") => Page::Settings,
             _ => Page::Downloads,
         };
@@ -377,6 +578,25 @@ impl SwiftPullApp {
             toast_anim_seq: 0,
             search_input,
             omni_input,
+            selected_task_id: None,
+            detail_replace_url_input,
+            detail_bt_files: Vec::new(),
+            detail_bt_peers: Vec::new(),
+            detail_sha256: None,
+            delete_with_files: false,
+            media_tab: MediaHubTab::Video,
+            media_url_input,
+            media_probe: None,
+            media_loading: false,
+            media_embed_subs: true,
+            sniff_url_input,
+            sniffed_items: Vec::new(),
+            sniff_loading: false,
+            bt_search_input,
+            bt_search_results: Vec::new(),
+            bt_search_loading: false,
+            rss_url_input,
+            rss_keyword_input,
             url_input,
             filename_input,
             save_dir_input,
@@ -434,11 +654,34 @@ impl SwiftPullApp {
             cfg_rpc_port_input,
             cfg_rpc_secret_input,
             cfg_github_mirrors_input,
+            cfg_staging_dir_input,
+            cfg_game_limit_input,
+            cfg_webhook_input,
+            cfg_post_cmd_input,
+            cfg_bind_iface_input,
+            cfg_drop_pin_input,
+            cfg_webdav_url_input,
+            cfg_webdav_user_input,
+            cfg_webdav_pass_input,
+            cfg_rule_domain_input,
+            cfg_rule_dir_input,
             cfg_rpc_enabled: cfg.rpc_enabled,
             cfg_auto_update: cfg.auto_check_updates,
             cfg_smart_routing: cfg.smart_routing,
             cfg_auto_categorize: cfg.auto_categorize,
             cfg_auto_failover: cfg.auto_failover,
+            cfg_minimize_to_tray: cfg.minimize_to_tray,
+            cfg_auto_launch: cfg.auto_launch,
+            cfg_prevent_sleep: cfg.prevent_sleep,
+            cfg_clipboard_monitor: cfg.clipboard_monitor,
+            cfg_auto_game_mode: cfg.auto_game_mode,
+            cfg_auto_extract: cfg.auto_extract_archives,
+            cfg_delete_archive: cfg.delete_archive_after_extract,
+            cfg_remote_drop: cfg.remote_drop_enabled,
+            cfg_webdav_enabled: cfg.webdav.enabled,
+            cfg_post_queue_action: cfg.post_queue_action,
+            tracker_syncing: false,
+            last_clipboard_seen: String::new(),
             _subscriptions: vec![search_sub],
         }
     }
@@ -925,6 +1168,50 @@ impl SwiftPullApp {
         cfg.smart_routing = self.cfg_smart_routing;
         cfg.auto_categorize = self.cfg_auto_categorize;
         cfg.auto_failover = self.cfg_auto_failover;
+        cfg.minimize_to_tray = self.cfg_minimize_to_tray;
+        cfg.auto_launch = self.cfg_auto_launch;
+        cfg.prevent_sleep = self.cfg_prevent_sleep;
+        cfg.clipboard_monitor = self.cfg_clipboard_monitor;
+        cfg.auto_game_mode = self.cfg_auto_game_mode;
+        if let Ok(gl) = self.cfg_game_limit_input.read(cx).value().trim().parse::<u64>() {
+            cfg.game_mode_limit_kbps = gl;
+        }
+        let stg = self.cfg_staging_dir_input.read(cx).value().to_string();
+        cfg.staging_dir = if stg.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(stg.trim()))
+        };
+        cfg.auto_extract_archives = self.cfg_auto_extract;
+        cfg.delete_archive_after_extract = self.cfg_delete_archive;
+        cfg.post_queue_action = self.cfg_post_queue_action;
+        let wh = self.cfg_webhook_input.read(cx).value().to_string();
+        cfg.webhook_url = if wh.trim().is_empty() {
+            None
+        } else {
+            Some(wh.trim().to_string())
+        };
+        let pcmd = self.cfg_post_cmd_input.read(cx).value().to_string();
+        cfg.post_download_cmd = if pcmd.trim().is_empty() {
+            None
+        } else {
+            Some(pcmd.trim().to_string())
+        };
+        let bif = self.cfg_bind_iface_input.read(cx).value().to_string();
+        cfg.bind_interface = if bif.trim().is_empty() {
+            None
+        } else {
+            Some(bif.trim().to_string())
+        };
+        cfg.remote_drop_enabled = self.cfg_remote_drop;
+        let pin = self.cfg_drop_pin_input.read(cx).value().to_string();
+        if !pin.trim().is_empty() {
+            cfg.remote_drop_pin = pin.trim().to_string();
+        }
+        cfg.webdav.enabled = self.cfg_webdav_enabled;
+        cfg.webdav.base_url = self.cfg_webdav_url_input.read(cx).value().trim().to_string();
+        cfg.webdav.username = self.cfg_webdav_user_input.read(cx).value().trim().to_string();
+        cfg.webdav.password = self.cfg_webdav_pass_input.read(cx).value().to_string();
         cfg.dark_mode = self.dark_mode;
         let mirrors_raw = self.cfg_github_mirrors_input.read(cx).value().to_string();
         cfg.github_mirrors = mirrors_raw
@@ -1481,9 +1768,395 @@ impl SwiftPullApp {
     }
 
     pub fn remove_task(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        let _ = self.controller.remove_task(&id, false);
+        let del_files = self.delete_with_files;
+        if self.selected_task_id.as_ref() == Some(&id) {
+            self.selected_task_id = None;
+        }
+        let _ = self.controller.remove_task(&id, del_files);
         self.snapshot = self.controller.snapshot();
-        self.notify_msg("任务已移除（保留本地文件）", false, cx);
+        self.notify_msg(
+            if del_files {
+                "任务及本地文件已一并删除"
+            } else {
+                "任务已移除（保留本地文件）"
+            },
+            false,
+            cx,
+        );
+    }
+
+    pub fn open_mini_widget(&mut self, cx: &mut Context<Self>) {
+        let ctrl = self.controller.clone();
+        let bounds = Bounds::new(point(px(40.), px(40.)), size(px(280.), px(64.)));
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            kind: WindowKind::PopUp,
+            titlebar: None,
+            window_background: WindowBackgroundAppearance::Blurred,
+            ..Default::default()
+        };
+        gpui_kit::open_window(opts, cx, move |_window, cx| {
+            cx.new(|cx| MiniWidgetView::new(ctrl.clone(), cx))
+        })
+        .detach_and_log_err(cx);
+        self.notify_msg("已弹出桌面液态玻璃悬浮网速胶囊（可拖放种子文件）", false, cx);
+    }
+
+    pub fn open_browser_extension_dir(&mut self, cx: &mut Context<Self>) {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("extensions").join("swiftpull-browser-ext"));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("extensions").join("swiftpull-browser-ext"));
+        }
+        candidates.push(PathBuf::from(r"d:\逆向\SwiftPull\extensions\swiftpull-browser-ext"));
+        if let Some(dir) = candidates.into_iter().find(|p| p.exists()) {
+            self.open_folder(&dir);
+            self.notify_msg("已打开浏览器扩展目录，请在 Chrome/Edge 扩展页点击「加载已解压的扩展程序」", false, cx);
+        } else {
+            self.notify_msg("未找到内置扩展目录，请重新下载完整便携包", true, cx);
+        }
+    }
+
+    pub fn open_task_detail(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_task_id = Some(id.clone());
+        self.detail_sha256 = None;
+        self.detail_bt_files.clear();
+        self.detail_bt_peers.clear();
+        self.detail_replace_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+        self.refresh_bt_detail_ui(id, window, cx);
+    }
+
+    pub fn replace_selected_task_url_ui(
+        &mut self,
+        id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_url = self.detail_replace_url_input.read(cx).value().to_string();
+        match self.controller.replace_task_url(&id, new_url, None) {
+            Ok(()) => {
+                self.detail_replace_url_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.snapshot = self.controller.snapshot();
+                self.notify_msg("已无损替换新直链并从已下载分片续传", false, cx);
+            }
+            Err(e) => self.notify_msg(format!("换链失败: {e}"), true, cx),
+        }
+    }
+
+    pub fn compute_task_sha256_ui(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        let ctrl = self.controller.clone();
+        self.notify_msg("正在计算本地文件 SHA-256...", false, cx);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn_blocking(move || {
+            let _ = tx.send(ctrl.compute_task_sha256(&id));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |app, _, cx| match res {
+                Ok(Ok(hash)) => {
+                    app.detail_sha256 = Some(hash);
+                    app.notify_msg("SHA-256 校验值已计算完成", false, cx);
+                }
+                Ok(Err(e)) => app.notify_msg(format!("校验失败: {e}"), true, cx),
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_bt_detail_ui(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        let ctrl = self.controller.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn(async move {
+            let files = ctrl.get_bt_files_async(&id).await.unwrap_or_default();
+            let peers = ctrl.get_bt_peers_async(&id).await.unwrap_or_default();
+            let _ = tx.send((files, peers));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok((files, peers)) = rx.await {
+                let _ = this.update_in(cx, |app, _, cx| {
+                    app.detail_bt_files = files;
+                    app.detail_bt_peers = peers;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_bt_sequential_ui(
+        &mut self,
+        id: TaskId,
+        sequential: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ctrl = self.controller.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn(async move {
+            let _ = tx.send(ctrl.update_bt_options_async(&id, None, sequential).await);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update_in(cx, |app, _, cx| match res {
+                    Ok(()) => {
+                        app.snapshot = app.controller.snapshot();
+                        app.notify_msg(
+                            if sequential {
+                                "已开启 BT 顺序下载（优先首尾片，支持边下边播）"
+                            } else {
+                                "已关闭 BT 顺序下载"
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => app.notify_msg(format!("设置失败: {e}"), true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn sync_trackers_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tracker_syncing {
+            return;
+        }
+        self.tracker_syncing = true;
+        self.notify_msg("正在拉取最新 100+ 公共 BT Tracker 列表...", false, cx);
+        let ctrl = self.controller.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn(async move {
+            let _ = tx.send(ctrl.sync_trackers_async().await);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.tracker_syncing = false;
+                app.snapshot = app.controller.snapshot();
+                match res {
+                    Ok(Ok(n)) => app.notify_msg(format!("已同步 {n} 个高可用 Tracker 并热注入 Aria2"), false, cx),
+                    Ok(Err(e)) => app.notify_msg(format!("同步 Tracker 失败: {e}"), true, cx),
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn add_site_rule_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let domain = self.cfg_rule_domain_input.read(cx).value().trim().to_string();
+        if domain.is_empty() {
+            self.notify_msg("请输入域名匹配模式（如 *.quark.cn）", true, cx);
+            return;
+        }
+        let dir_raw = self.cfg_rule_dir_input.read(cx).value().trim().to_string();
+        let save_dir = if dir_raw.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(dir_raw))
+        };
+        let mut cfg = self.controller.config();
+        cfg.site_rules.push(SiteRule {
+            id: new_task_id(),
+            domain_pattern: domain,
+            backend: None,
+            threads: None,
+            proxy_mode: SiteProxyMode::Direct,
+            save_dir,
+            speed_limit_kbps: 0,
+            headers: HashMap::new(),
+            enabled: true,
+        });
+        let _ = self.controller.save_config(cfg);
+        self.cfg_rule_domain_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.cfg_rule_dir_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.snapshot = self.controller.snapshot();
+        self.notify_msg("已添加站点直连与目录规则", false, cx);
+    }
+
+    pub fn probe_media_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.media_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.notify_msg("请输入视频页面链接", true, cx);
+            return;
+        }
+        self.media_loading = true;
+        self.notify_msg("正在调用内置 yt-dlp 解析画质列表（首次将自动下载 yt-dlp.exe）...", false, cx);
+        let ctrl = self.controller.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn(async move {
+            let _ = tx.send(ctrl.probe_media_async(url).await);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.media_loading = false;
+                match res {
+                    Ok(Ok(probe)) => {
+                        let n = probe.formats.len();
+                        app.media_probe = Some(probe);
+                        app.notify_msg(format!("媒体解析成功（共 {n} 种可选画质/音轨）"), false, cx);
+                    }
+                    Ok(Err(e)) => app.notify_msg(format!("媒体解析失败: {e}"), true, cx),
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn download_media_format_ui(
+        &mut self,
+        url: String,
+        format_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let embed_subs = self.media_embed_subs;
+        let save_dir = self.controller.config().default_save_dir.join("视频影音");
+        self.notify_msg("正在通过内置 yt-dlp 下载媒体文件...", false, cx);
+        let ctrl = self.controller.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn(async move {
+            let _ = tx.send(ctrl.download_media_async(url, format_id, embed_subs, save_dir).await);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |app, _, cx| match res {
+                Ok(Ok(msg)) => app.notify_msg(msg, false, cx),
+                Ok(Err(e)) => app.notify_msg(format!("媒体下载失败: {e}"), true, cx),
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    pub fn sniff_page_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.sniff_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.notify_msg("请输入要嗅探的网页链接", true, cx);
+            return;
+        }
+        self.sniff_loading = true;
+        self.notify_msg("正在抓取网页并嗅探全部可下载资源...", false, cx);
+        let ctrl = self.controller.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn(async move {
+            let _ = tx.send(ctrl.sniff_page_async(url).await);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.sniff_loading = false;
+                match res {
+                    Ok(Ok(list)) => {
+                        let n = list.len();
+                        app.sniffed_items = list;
+                        app.notify_msg(format!("嗅探完成，共发现 {n} 个可下载资源"), false, cx);
+                    }
+                    Ok(Err(e)) => app.notify_msg(format!("网页嗅探失败: {e}"), true, cx),
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn search_torrents_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.bt_search_input.read(cx).value().trim().to_string();
+        if q.is_empty() {
+            self.notify_msg("请输入搜索关键词", true, cx);
+            return;
+        }
+        self.bt_search_loading = true;
+        self.notify_msg("正在检索公开 BT 索引...", false, cx);
+        let ctrl = self.controller.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn(async move {
+            let _ = tx.send(ctrl.search_torrents_async(q).await);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.bt_search_loading = false;
+                match res {
+                    Ok(Ok(list)) => {
+                        let n = list.len();
+                        app.bt_search_results = list;
+                        app.notify_msg(format!("搜索完成，找到 {n} 条按做种数排序的结果"), false, cx);
+                    }
+                    Ok(Err(e)) => app.notify_msg(format!("搜索失败: {e}"), true, cx),
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn check_rss_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notify_msg("正在检查全部 RSS 订阅源...", false, cx);
+        let ctrl = self.controller.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctrl.runtime().spawn(async move {
+            let _ = tx.send(ctrl.check_rss_feeds_async().await);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.snapshot = app.controller.snapshot();
+                match res {
+                    Ok(Ok(n)) => app.notify_msg(format!("RSS 检查完成，自动新增 {n} 个下载任务"), false, cx),
+                    Ok(Err(e)) => app.notify_msg(format!("RSS 检查失败: {e}"), true, cx),
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_dropped_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let cfg = self.controller.config();
+        let mut added = 0usize;
+        for p in paths.paths() {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "torrent" | "metalink" | "meta4") {
+                let req = DownloadRequest::new(
+                    p.to_string_lossy().into_owned(),
+                    cfg.default_save_dir.clone(),
+                );
+                if self.controller.submit_task(req).is_ok() {
+                    added += 1;
+                }
+            } else if ext == "txt" {
+                if let Ok(content) = std::fs::read_to_string(p) {
+                    for line in parser::split_batch_inputs(&content) {
+                        let req = DownloadRequest::new(line, cfg.default_save_dir.clone());
+                        if self.controller.submit_task(req).is_ok() {
+                            added += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if added > 0 {
+            self.snapshot = self.controller.snapshot();
+            self.switch_page(Page::Downloads, cx);
+            self.notify_msg(format!("拖放导入成功：已入队 {added} 个下载任务"), false, cx);
+        }
     }
 
     fn nav_item(
@@ -1611,6 +2284,9 @@ impl Render for SwiftPullApp {
             .overflow_hidden()
             .bg(tokens.window_bg)
             .text_color(cx.theme().foreground)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.handle_dropped_paths(paths, cx);
+            }))
             // Ambient drifting liquid light orbs behind the frosted panels
             .child(theme_glass::render_ambient_orbs(dark_mode, glass_material))
             // Floating Liquid Glass Shell
@@ -1672,8 +2348,10 @@ impl Render for SwiftPullApp {
                             .child(self.nav_item("nav-dl", Page::Downloads, IconName::Download, Some(active_count), cx))
                             .child(self.nav_item("nav-new", Page::NewTask, IconName::Plus, None, cx))
                             .child(self.nav_item("nav-netdisk", Page::Netdisk, IconName::Cloud, None, cx))
+                            .child(self.nav_item("nav-media", Page::MediaHub, IconName::Film, None, cx))
                             .child(self.nav_item("nav-engines", Page::Engines, IconName::Server, None, cx))
                             .child(self.nav_item("nav-linkswift", Page::LinkSwift, IconName::Link, None, cx))
+                            .child(self.nav_item("nav-stats", Page::Stats, IconName::Layers, None, cx))
                             .child(self.nav_item("nav-settings", Page::Settings, IconName::Settings, None, cx))
                             .child(div().flex_1())
                             // Sidebar Footer Frosted Status Well
@@ -1878,6 +2556,16 @@ impl Render for SwiftPullApp {
                                                             )),
                                                     ),
                                             )
+                                            .child(
+                                                Button::new("btn-open-mini-widget")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::Sparkles)
+                                                    .label("悬浮胶囊")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_mini_widget(cx);
+                                                    })),
+                                            )
                                             .when_some(toast, |el, t| {
                                                 el.child(
                                                     div()
@@ -1948,11 +2636,17 @@ impl Render for SwiftPullApp {
                                         Page::Netdisk => {
                                             views::netdisk::render(self, cx).into_any_element()
                                         }
+                                        Page::MediaHub => {
+                                            views::media_hub::render(self, cx).into_any_element()
+                                        }
                                         Page::Engines => {
                                             views::engines::render(self, cx).into_any_element()
                                         }
                                         Page::LinkSwift => {
                                             views::linkswift::render(self, cx).into_any_element()
+                                        }
+                                        Page::Stats => {
+                                            views::stats::render(self, cx).into_any_element()
                                         }
                                         Page::Settings => {
                                             views::settings::render(self, cx).into_any_element()

@@ -1,10 +1,13 @@
+pub mod os_win;
 pub mod updater;
 
-use chrono::Utc;
+use chrono::{Timelike, Utc};
 use core_model::{
-    AppConfig, AppResult, BackendHealth, BackendKind, DownloadRequest, DownloadTask,
-    IncomingPushLog, ManagedEngineStatus, NetdiskEntry, ResolvedFile, ShareFileItem,
-    ShareParseResult, ShareProvider, TaskId, TaskStatus, UpdateState, new_task_id,
+    AppConfig, AppResult, BackendHealth, BackendKind, BtFileItem, BtPeerInfo, DownloadRequest,
+    DownloadStats, DownloadTask, IncomingPushLog, ManagedEngineStatus, MediaProbeResult,
+    NetdiskEntry, ResolvedFile, ShareFileItem, ShareParseResult, ShareProvider, SiteProxyMode,
+    SniffedResource, TaskCategory, TaskId, TaskStatus, TorrentSearchResult, UpdateState,
+    new_task_id,
 };
 use engine_adapters::{
     Aria2Adapter, GopeedAdapter, ManagedEngineKind, SidecarManager, check_all_health,
@@ -33,6 +36,9 @@ pub struct AppSnapshot {
     pub rpc_error: Option<String>,
     pub update_state: UpdateState,
     pub speed_history: Vec<u64>,
+    pub game_mode_active: bool,
+    pub stats: DownloadStats,
+    pub remote_drop_url: Option<String>,
     pub config: AppConfig,
     pub version: u64,
 }
@@ -82,6 +88,9 @@ struct ControllerState {
     rpc_error: Option<String>,
     update_state: UpdateState,
     speed_history: Vec<u64>,
+    game_mode_active: bool,
+    manual_game_mode: bool,
+    wake_lock_active: bool,
     version: u64,
 }
 
@@ -186,6 +195,9 @@ impl AppController {
             rpc_error: None,
             update_state: UpdateState::Idle,
             speed_history: vec![0; 24],
+            game_mode_active: false,
+            manual_game_mode: false,
+            wake_lock_active: false,
             version: 1,
         }));
 
@@ -228,6 +240,8 @@ impl AppController {
         });
         let engine = NativeEngine::new(storage.clone(), on_update);
         engine.set_speed_limit_kbps(config.speed_limit_kbps);
+        engine.set_staging_dir(config.staging_dir.clone());
+        engine.set_bind_interface(config.bind_interface.clone());
 
         let mut initial_cookies = HashMap::new();
         if let Ok(Some(qk)) = secrets.get(SECRET_QUARK_COOKIE) {
@@ -282,6 +296,10 @@ impl AppController {
         let st = self.state.read();
         let mut tasks: Vec<DownloadTask> = st.tasks.values().cloned().collect();
         tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let stats = compute_stats(&tasks);
+        let remote_drop_url = os_win::detect_lan_ipv4().map(|ip| {
+            format!("http://{ip}:{}/drop", st.config.rpc_port)
+        });
         AppSnapshot {
             tasks,
             push_logs: st.push_logs.clone(),
@@ -292,6 +310,9 @@ impl AppController {
             rpc_error: st.rpc_error.clone(),
             update_state: st.update_state.clone(),
             speed_history: st.speed_history.clone(),
+            game_mode_active: st.game_mode_active,
+            stats,
+            remote_drop_url,
             config: st.config.clone(),
             version: st.version,
         }
@@ -307,18 +328,25 @@ impl AppController {
 
     pub fn save_config(&self, mut cfg: AppConfig) -> AppResult<()> {
         cfg.default_threads = cfg.default_threads.clamp(1, core_model::MAX_THREADS);
-        let (rpc_changed, speed_changed, threads_changed, proxy_changed, mirrors_changed) = {
+        let (rpc_changed, speed_changed, threads_changed, proxy_changed, mirrors_changed, autolaunch_changed) = {
             let st = self.state.read();
             let rpc_diff = st.config.rpc_host != cfg.rpc_host
                 || st.config.rpc_port != cfg.rpc_port
                 || st.config.rpc_enabled != cfg.rpc_enabled
-                || st.config.rpc_secret != cfg.rpc_secret;
+                || st.config.rpc_secret != cfg.rpc_secret
+                || st.config.remote_drop_enabled != cfg.remote_drop_enabled;
             let speed_diff = st.config.speed_limit_kbps != cfg.speed_limit_kbps;
             let threads_diff = st.config.default_threads != cfg.default_threads;
             let proxy_diff = st.config.proxy_url != cfg.proxy_url;
             let mirrors_diff = st.config.github_mirrors != cfg.github_mirrors;
-            (rpc_diff, speed_diff, threads_diff, proxy_diff, mirrors_diff)
+            let autolaunch_diff = st.config.auto_launch != cfg.auto_launch;
+            (rpc_diff, speed_diff, threads_diff, proxy_diff, mirrors_diff, autolaunch_diff)
         };
+        self.engine.set_staging_dir(cfg.staging_dir.clone());
+        self.engine.set_bind_interface(cfg.bind_interface.clone());
+        if autolaunch_changed {
+            let _ = os_win::set_windows_autolaunch(cfg.auto_launch);
+        }
         self.config_store.save(&cfg)?;
         let mut active_reloads: Vec<(TaskId, Option<Vec<String>>)> = Vec::new();
         {
@@ -478,11 +506,57 @@ impl AppController {
                 engine_native::detect_configured_windows_proxy()
             }
         });
+        let mut route_reason = plan.route_reason;
+        // Apply user-defined Site Rules
+        if let Some(rule) = core_model::match_site_rule(&req.url, &cfg.site_rules) {
+            if let Some(b) = rule.backend {
+                req.backend = b;
+            }
+            if let Some(th) = rule.threads {
+                req.threads = th.clamp(1, core_model::MAX_THREADS);
+            }
+            if let Some(sd) = &rule.save_dir {
+                req.save_dir = sd.clone();
+            }
+            match rule.proxy_mode {
+                SiteProxyMode::Direct => req.proxy = None,
+                SiteProxyMode::ForceProxy => {
+                    if req.proxy.is_none() {
+                        req.proxy = cfg
+                            .proxy_url
+                            .clone()
+                            .or_else(engine_native::detect_configured_windows_proxy);
+                    }
+                }
+                SiteProxyMode::Auto => {}
+            }
+            for (k, v) in &rule.headers {
+                req.headers.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            route_reason = format!("站点规则 · {} → {}", rule.domain_pattern, req.backend.short_label());
+        }
+        // Apply optional JSON parser plugins from data_dir/plugins
+        let plugins_dir = default_app_data_dir().join("plugins");
+        let plugins = parser::extras::load_parser_plugins(&plugins_dir);
+        if !plugins.is_empty() {
+            let force_direct = parser::extras::apply_parser_plugins(
+                &req.url,
+                &mut req.headers,
+                &mut req.mirror_urls,
+                &plugins,
+            );
+            if force_direct {
+                req.proxy = None;
+            }
+        }
         if req.mirror_urls.is_empty() && parser::is_github_release_url(&req.url) {
             req.mirror_urls = parser::build_github_mirrors(&req.url, &cfg.github_mirrors);
             if req.origin == core_model::SourceOrigin::Manual {
                 req.origin = core_model::SourceOrigin::GitHubParser;
             }
+        } else if req.mirror_urls.is_empty() && core_model::is_huggingface_url(&req.url) {
+            req.mirror_urls = parser::extras::build_huggingface_mirrors(&req.url);
+            route_reason = "智能路由 · HuggingFace 模型镜像双路加速".to_string();
         }
         let is_bt_or_meta = core_model::is_magnet_url(&req.url)
             || core_model::is_torrent_target(&req.url)
@@ -490,7 +564,7 @@ impl AppController {
         let task_id = new_task_id();
         let mut task = DownloadTask::from_request(task_id.clone(), req);
         task.category = plan.category;
-        task.route_reason = Some(plan.route_reason);
+        task.route_reason = Some(route_reason);
         if !is_bt_or_meta {
             task.filename = core_model::unique_filename_in_dir(&task.save_dir, &task.filename);
         }
@@ -613,11 +687,29 @@ impl AppController {
                 })
                 .count();
             let mut launched = Vec::new();
+            let cur_hour = chrono::Local::now().hour() as u8;
             while running < max_conc {
                 let next_id = st
                     .tasks
                     .values()
-                    .filter(|t| t.status == TaskStatus::Queued)
+                    .filter(|t| {
+                        if t.status != TaskStatus::Queued {
+                            return false;
+                        }
+                        if let Some(q) = cfg.queues.iter().find(|q| q.id == t.queue_id) {
+                            if !q.enabled {
+                                return false;
+                            }
+                            if !core_model::is_within_schedule(
+                                q.schedule_start_hour,
+                                q.schedule_end_hour,
+                                cur_hour,
+                            ) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
                     .max_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.created_at.cmp(&a.created_at)))
                     .map(|t| t.id.clone());
                 let Some(id) = next_id else {
@@ -1374,30 +1466,41 @@ impl AppController {
         let state = self.state.clone();
         let storage = self.storage.clone();
         let queue_notify = self.queue_notify.clone();
+        let engine = self.engine.clone();
+        let ctrl_hooks = self.clone();
         self.rt.spawn(async move {
             let mut miss_counts: std::collections::HashMap<TaskId, u32> =
                 std::collections::HashMap::new();
             let mut last_ext_completed: std::collections::HashMap<TaskId, (u64, std::time::Instant)> =
                 std::collections::HashMap::new();
+            let mut meta_started: std::collections::HashMap<TaskId, std::time::Instant> =
+                std::collections::HashMap::new();
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
                         if *stop_rx.borrow() {
+                            os_win::set_sleep_prevention(false);
                             return;
                         }
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                 }
+                tick_count = tick_count.wrapping_add(1);
 
-                // Sample rolling 24-point global + per-task Steam telemetry every second
-                {
+                // Sample rolling 24-point global + per-task Steam telemetry + WakeLock + GameMode
+                let (want_wake_lock, prev_wake_lock, check_game_mode, manual_game, game_limit, base_limit, waiting_net_ids) = {
                     let mut st = state.write();
                     let now_inst = std::time::Instant::now();
                     st.pending_status.retain(|_, (_, until)| *until > now_inst);
 
                     let mut cur_speed: u64 = 0;
                     let mut has_active = false;
+                    let mut waiting_net = Vec::new();
                     for t in st.tasks.values_mut() {
+                        if t.waiting_network && t.status == TaskStatus::Failed {
+                            waiting_net.push(t.id.clone());
+                        }
                         if matches!(
                             t.status,
                             TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Verifying
@@ -1426,6 +1529,43 @@ impl AppController {
                     }
                     if has_active || cur_speed != prev_speed || cur_speed > 0 {
                         st.version = st.version.wrapping_add(1);
+                    }
+                    let want_wl = has_active && st.config.prevent_sleep;
+                    let prev_wl = st.wake_lock_active;
+                    st.wake_lock_active = want_wl;
+                    (
+                        want_wl,
+                        prev_wl,
+                        st.config.auto_game_mode && !st.manual_game_mode && tick_count % 3 == 0,
+                        st.manual_game_mode,
+                        st.config.game_mode_limit_kbps,
+                        st.config.speed_limit_kbps,
+                        waiting_net,
+                    )
+                };
+
+                if want_wake_lock != prev_wake_lock {
+                    os_win::set_sleep_prevention(want_wake_lock);
+                }
+                if check_game_mode && !manual_game {
+                    let in_game = os_win::is_fullscreen_game_active();
+                    let prev_game = state.read().game_mode_active;
+                    if in_game != prev_game {
+                        engine.set_speed_limit_kbps(if in_game { game_limit } else { base_limit });
+                        let mut st = state.write();
+                        st.game_mode_active = in_game;
+                        st.version = st.version.wrapping_add(1);
+                    }
+                }
+                if !waiting_net_ids.is_empty() && tick_count % 5 == 0 && os_win::is_network_likely_online() {
+                    for wid in waiting_net_ids {
+                        {
+                            let mut st = state.write();
+                            if let Some(t) = st.tasks.get_mut(&wid) {
+                                t.waiting_network = false;
+                            }
+                        }
+                        let _ = ctrl_hooks.resume_task(&wid);
                     }
                 }
 
@@ -1603,26 +1743,43 @@ impl AppController {
                             };
                             if prog.status == TaskStatus::Failed {
                                 t.error = prog.error;
+                                t.is_dead_magnet = false;
+                                meta_started.remove(&task_id);
                             } else if prog.is_metadata {
-                                t.error = Some(if t.backend == BackendKind::Gopeed {
+                                let started_at = *meta_started.entry(task_id.clone()).or_insert(now_inst);
+                                let stalled_60s = prog.active_threads == 0
+                                    && prog.num_seeders == 0
+                                    && started_at.elapsed().as_secs() >= 60;
+                                t.is_dead_magnet = stalled_60s;
+                                t.error = Some(if stalled_60s {
+                                    "已探测超 60 秒仍 0 连接（疑似冷门/断种，建议切换有源链接或同步 100+ Tracker）".to_string()
+                                } else if t.backend == BackendKind::Gopeed {
                                     "Gopeed 正在通过 DHT / Tracker 获取磁力元数据（若长期无响应，建议改用智能路由 / Aria2）...".to_string()
                                 } else if prog.active_threads == 0 && prog.num_seeders == 0 {
-                                    "正在通过 DHT / 12 个 Tracker 寻找做种节点（当前 0 连接，冷门资源可能无源）...".to_string()
+                                    "正在通过 DHT / 公共 Tracker 寻找做种节点（当前 0 连接）...".to_string()
                                 } else {
                                     format!(
                                         "正在连接 DHT / Tracker 获取磁力元数据（连接 {} / 做种 {}）...",
                                         prog.active_threads, prog.num_seeders
                                     )
                                 });
-                            } else if t.error.as_deref().is_some_and(|e| {
-                                e.starts_with("已推送到 ")
-                                    || e.starts_with("已获取 BT 元数据")
-                                    || e.starts_with("正在连接 DHT")
-                                    || e.starts_with("正在通过 DHT / 12 个 Tracker")
-                                    || e.starts_with("Gopeed 正在通过 DHT")
-                                    || e.starts_with("正在重连外部引擎")
-                            }) {
-                                t.error = None;
+                            } else {
+                                t.is_dead_magnet = false;
+                                meta_started.remove(&task_id);
+                                if t.error.as_deref().is_some_and(|e| {
+                                    e.starts_with("已推送到 ")
+                                        || e.starts_with("已获取 BT 元数据")
+                                        || e.starts_with("正在连接 DHT")
+                                        || e.starts_with("正在通过 DHT")
+                                        || e.starts_with("已探测超 60 秒")
+                                        || e.starts_with("Gopeed 正在通过 DHT")
+                                        || e.starts_with("正在重连外部引擎")
+                                }) {
+                                    t.error = None;
+                                }
+                            }
+                            if t.status == TaskStatus::Completed && prev_status != TaskStatus::Completed {
+                                ctrl_hooks.trigger_post_completion_hooks(t.clone());
                             }
                             t.updated_at = now;
                             persist_list.push(t.clone());
@@ -1780,6 +1937,7 @@ impl AppController {
     }
 
     pub fn shutdown(&self) {
+        os_win::set_sleep_prevention(false);
         let _ = self.poll_stop_tx.send(true);
         self.pause_all();
         self.sidecars.stop_all();
@@ -1787,6 +1945,419 @@ impl AppController {
             h.stop();
         }
     }
+
+    /// Replaces an expired direct download URL (and optional headers) while keeping local `.swp` & segments intact.
+    pub fn replace_task_url(
+        &self,
+        id: &TaskId,
+        new_url: String,
+        new_headers: Option<HashMap<String, String>>,
+    ) -> AppResult<()> {
+        let trimmed = new_url.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(core_model::SwiftPullError::InvalidInput("新链接不能为空".into()));
+        }
+        let updated = {
+            let mut st = self.state.write();
+            let Some(t) = st.tasks.get_mut(id) else {
+                return Err(core_model::SwiftPullError::NotFound(id.clone()));
+            };
+            t.url = trimmed;
+            if let Some(h) = new_headers {
+                for (k, v) in h {
+                    t.headers.insert(k, v);
+                }
+            }
+            t.etag = None;
+            t.last_modified = None;
+            t.error = Some("已替换新直链，保留已有分片进度续传".to_string());
+            t.status = TaskStatus::Paused;
+            t.updated_at = Utc::now();
+            let cloned = t.clone();
+            st.pending_status.remove(id);
+            st.version = st.version.wrapping_add(1);
+            cloned
+        };
+        self.storage.upsert_task(&updated)?;
+        self.resume_task(id)
+    }
+
+    pub fn change_task_save_dir(&self, id: &TaskId, new_dir: std::path::PathBuf) -> AppResult<()> {
+        let updated = {
+            let mut st = self.state.write();
+            let Some(t) = st.tasks.get_mut(id) else {
+                return Ok(());
+            };
+            t.save_dir = new_dir;
+            t.updated_at = Utc::now();
+            let cloned = t.clone();
+            st.version = st.version.wrapping_add(1);
+            cloned
+        };
+        self.storage.upsert_task(&updated)
+    }
+
+    pub fn set_task_queue(&self, id: &TaskId, queue_id: String) -> AppResult<()> {
+        let updated = {
+            let mut st = self.state.write();
+            let Some(t) = st.tasks.get_mut(id) else {
+                return Ok(());
+            };
+            t.queue_id = queue_id;
+            t.updated_at = Utc::now();
+            let cloned = t.clone();
+            st.version = st.version.wrapping_add(1);
+            cloned
+        };
+        self.storage.upsert_task(&updated)?;
+        self.pump_queue();
+        Ok(())
+    }
+
+    pub fn compute_task_sha256(&self, id: &TaskId) -> AppResult<String> {
+        let task = self
+            .state
+            .read()
+            .tasks
+            .get(id)
+            .cloned()
+            .ok_or_else(|| core_model::SwiftPullError::NotFound(id.clone()))?;
+        let path = if task.final_path().exists() {
+            task.final_path()
+        } else if task.part_path().exists() {
+            task.part_path()
+        } else {
+            return Err(core_model::SwiftPullError::Io("本地文件尚未生成".into()));
+        };
+        engine_native::compute_local_file_sha256(&path)
+    }
+
+    pub fn set_speed_limit_quick(&self, kbps: u64, manual_game_mode: bool) -> AppResult<()> {
+        let mut cfg = self.config();
+        if manual_game_mode {
+            let limit = if kbps > 0 { kbps } else { cfg.game_mode_limit_kbps };
+            self.engine.set_speed_limit_kbps(limit);
+            let mut st = self.state.write();
+            st.manual_game_mode = true;
+            st.game_mode_active = true;
+            st.version = st.version.wrapping_add(1);
+            return Ok(());
+        }
+        cfg.speed_limit_kbps = kbps;
+        {
+            let mut st = self.state.write();
+            st.manual_game_mode = false;
+            st.game_mode_active = false;
+        }
+        self.save_config(cfg)
+    }
+
+    pub async fn sync_trackers_async(&self) -> AppResult<usize> {
+        let cfg = self.config();
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .or_else(engine_native::detect_configured_windows_proxy);
+        let trackers = engine_adapters::media::fetch_live_trackers(proxy.as_deref()).await?;
+        let count = trackers.len();
+        let _ = Aria2Adapter::aria2(cfg.aria2.clone())
+            .apply_global_trackers(&trackers)
+            .await;
+        let _ = Aria2Adapter::motrix(cfg.motrix.clone())
+            .apply_global_trackers(&trackers)
+            .await;
+        let mut next_cfg = self.config();
+        next_cfg.cached_trackers = trackers;
+        let _ = self.save_config(next_cfg);
+        Ok(count)
+    }
+
+    pub async fn get_bt_files_async(&self, id: &TaskId) -> AppResult<Vec<BtFileItem>> {
+        let (cfg, backend, gid) = {
+            let st = self.state.read();
+            let t = st
+                .tasks
+                .get(id)
+                .ok_or_else(|| core_model::SwiftPullError::NotFound(id.clone()))?;
+            (
+                st.config.clone(),
+                t.backend,
+                t.external_gid.clone().unwrap_or_default(),
+            )
+        };
+        if gid.is_empty() {
+            return Ok(Vec::new());
+        }
+        match backend {
+            BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2).get_files(&gid).await,
+            BackendKind::Motrix => Aria2Adapter::motrix(cfg.motrix).get_files(&gid).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn get_bt_peers_async(&self, id: &TaskId) -> AppResult<Vec<BtPeerInfo>> {
+        let (cfg, backend, gid) = {
+            let st = self.state.read();
+            let t = st
+                .tasks
+                .get(id)
+                .ok_or_else(|| core_model::SwiftPullError::NotFound(id.clone()))?;
+            (
+                st.config.clone(),
+                t.backend,
+                t.external_gid.clone().unwrap_or_default(),
+            )
+        };
+        if gid.is_empty() {
+            return Ok(Vec::new());
+        }
+        match backend {
+            BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2).get_peers(&gid).await,
+            BackendKind::Motrix => Aria2Adapter::motrix(cfg.motrix).get_peers(&gid).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn update_bt_options_async(
+        &self,
+        id: &TaskId,
+        selected_files: Option<String>,
+        sequential: bool,
+    ) -> AppResult<()> {
+        let (cfg, backend, gid) = {
+            let mut st = self.state.write();
+            let (backend, gid) = {
+                let t = st
+                    .tasks
+                    .get_mut(id)
+                    .ok_or_else(|| core_model::SwiftPullError::NotFound(id.clone()))?;
+                t.bt_selected_files = selected_files.clone();
+                t.bt_sequential = sequential;
+                t.updated_at = Utc::now();
+                let _ = self.storage.upsert_task(t);
+                (t.backend, t.external_gid.clone().unwrap_or_default())
+            };
+            st.version = st.version.wrapping_add(1);
+            (st.config.clone(), backend, gid)
+        };
+        if gid.is_empty() {
+            return Ok(());
+        }
+        let mut opts = serde_json::Map::new();
+        if let Some(sel) = selected_files.filter(|s| !s.trim().is_empty()) {
+            opts.insert("select-file".into(), serde_json::Value::String(sel));
+        }
+        if sequential {
+            opts.insert(
+                "bt-prioritize-piece".into(),
+                serde_json::Value::String("head,tail".into()),
+            );
+        }
+        if opts.is_empty() {
+            return Ok(());
+        }
+        match backend {
+            BackendKind::Aria2 => Aria2Adapter::aria2(cfg.aria2).change_option(&gid, opts).await,
+            BackendKind::Motrix => Aria2Adapter::motrix(cfg.motrix).change_option(&gid, opts).await,
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn probe_media_async(&self, url: String) -> AppResult<MediaProbeResult> {
+        let cfg = self.config();
+        let ytdlp = self.sidecars.ensure_ytdlp_exe(&cfg).await?;
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .or_else(engine_native::detect_configured_windows_proxy);
+        engine_adapters::media::probe_media_with_ytdlp(&ytdlp, &url, proxy.as_deref()).await
+    }
+
+    pub async fn download_media_async(
+        &self,
+        url: String,
+        format_id: String,
+        embed_subs: bool,
+        save_dir: std::path::PathBuf,
+    ) -> AppResult<String> {
+        let cfg = self.config();
+        let ytdlp = self.sidecars.ensure_ytdlp_exe(&cfg).await?;
+        let ffmpeg = self.sidecars.locate_ffmpeg_dir();
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .or_else(engine_native::detect_configured_windows_proxy);
+        engine_adapters::media::download_media_with_ytdlp(
+            &ytdlp,
+            ffmpeg.as_deref(),
+            &url,
+            &format_id,
+            embed_subs,
+            &save_dir,
+            proxy.as_deref(),
+        )
+        .await
+    }
+
+    pub async fn sniff_page_async(&self, url: String) -> AppResult<Vec<SniffedResource>> {
+        let cfg = self.config();
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .or_else(engine_native::detect_configured_windows_proxy);
+        parser::extras::sniff_page_links(&url, proxy.as_deref()).await
+    }
+
+    pub async fn search_torrents_async(&self, query: String) -> AppResult<Vec<TorrentSearchResult>> {
+        let cfg = self.config();
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .or_else(engine_native::detect_configured_windows_proxy);
+        parser::extras::search_public_torrents(&query, proxy.as_deref()).await
+    }
+
+    pub async fn check_rss_feeds_async(&self) -> AppResult<usize> {
+        let cfg = self.config();
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .or_else(engine_native::detect_configured_windows_proxy);
+        let existing_urls: std::collections::HashSet<String> = self
+            .state
+            .read()
+            .tasks
+            .values()
+            .map(|t| t.url.clone())
+            .collect();
+        let mut added = 0usize;
+        for feed in cfg.rss_feeds.iter().filter(|f| f.enabled) {
+            if let Ok(entries) = parser::extras::fetch_and_match_rss(feed, proxy.as_deref()).await {
+                for entry in entries.into_iter().take(10) {
+                    if existing_urls.contains(&entry.url) {
+                        continue;
+                    }
+                    let dir = feed
+                        .save_dir
+                        .clone()
+                        .unwrap_or_else(|| cfg.default_save_dir.clone());
+                    let mut req = DownloadRequest::new(entry.url, dir);
+                    if !entry.title.trim().is_empty() {
+                        req.filename = Some(core_model::sanitize_filename(&entry.title));
+                    }
+                    req.threads = cfg.default_threads;
+                    req.backend = cfg.default_backend;
+                    if self.submit_task(req).is_ok() {
+                        added += 1;
+                    }
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn trigger_post_completion_hooks(&self, task: DownloadTask) {
+        let cfg = self.config();
+        let all_idle = {
+            let st = self.state.read();
+            st.tasks.values().all(|t| {
+                !matches!(
+                    t.status,
+                    TaskStatus::Queued | TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::Verifying
+                )
+            })
+        };
+        let rt = self.rt.clone();
+        rt.spawn(async move {
+            let final_path = task.final_path();
+            if cfg.post_queue_action != core_model::PostQueueAction::None {
+                os_win::show_windows_toast(
+                    "SwiftPull 下载完成",
+                    &format!("{} 已下载完成", task.filename),
+                );
+            }
+            if cfg.auto_extract_archives
+                && final_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                && final_path.exists()
+            {
+                let del = cfg.delete_archive_after_extract;
+                let fp = final_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = engine_adapters::media::extract_zip_archive(&fp, del);
+                })
+                .await;
+            }
+            if cfg.webdav.enabled && final_path.exists() {
+                let _ = engine_adapters::media::upload_to_webdav(&cfg.webdav, &final_path).await;
+            }
+            if let Some(cmd) = cfg.post_download_cmd.as_deref() {
+                os_win::run_post_download_cmd(cmd, &final_path);
+            }
+            if let Some(wh) = cfg.webhook_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(8))
+                    .build()
+                {
+                    let _ = client
+                        .post(wh)
+                        .json(&serde_json::json!({
+                            "event": "download_completed",
+                            "task_id": task.id,
+                            "filename": task.filename,
+                            "bytes": task.downloaded_bytes,
+                            "path": final_path.to_string_lossy(),
+                        }))
+                        .send()
+                        .await;
+                }
+            }
+            if all_idle {
+                os_win::execute_post_queue_action(cfg.post_queue_action, &task.save_dir);
+            }
+        });
+    }
+}
+
+fn compute_stats(tasks: &[DownloadTask]) -> DownloadStats {
+    let mut stats = DownloadStats::default();
+    let mut backend_map: HashMap<BackendKind, (usize, u64)> = HashMap::new();
+    let mut cat_map: HashMap<TaskCategory, (usize, u64)> = HashMap::new();
+    for t in tasks {
+        stats.total_downloaded_bytes = stats
+            .total_downloaded_bytes
+            .saturating_add(t.downloaded_bytes);
+        stats.peak_speed_bps = stats.peak_speed_bps.max(t.peak_speed_bps).max(t.speed_bps);
+        match t.status {
+            TaskStatus::Completed | TaskStatus::DispatchedExternal => stats.completed_count += 1,
+            TaskStatus::Failed => stats.failed_count += 1,
+            TaskStatus::Probing | TaskStatus::Downloading | TaskStatus::Verifying => {
+                stats.active_count += 1;
+            }
+            _ => {}
+        }
+        let b = backend_map.entry(t.backend).or_insert((0, 0));
+        b.0 += 1;
+        b.1 = b.1.saturating_add(t.downloaded_bytes);
+        let c = cat_map.entry(t.category).or_insert((0, 0));
+        c.0 += 1;
+        c.1 = c.1.saturating_add(t.downloaded_bytes);
+    }
+    let mut by_backend: Vec<_> = backend_map
+        .into_iter()
+        .map(|(k, (cnt, bytes))| (k, cnt, bytes))
+        .collect();
+    by_backend.sort_by(|a, b| b.2.cmp(&a.2));
+    let mut by_category: Vec<_> = cat_map
+        .into_iter()
+        .map(|(k, (cnt, bytes))| (k, cnt, bytes))
+        .collect();
+    by_category.sort_by(|a, b| b.2.cmp(&a.2));
+    stats.by_backend = by_backend;
+    stats.by_category = by_category;
+    stats
 }
 
 impl RpcHost for AppController {
@@ -1830,6 +2401,10 @@ impl RpcHost for AppController {
 
     fn default_backend(&self) -> BackendKind {
         self.config().default_backend
+    }
+
+    fn remote_drop_pin(&self) -> String {
+        self.config().remote_drop_pin
     }
 }
 
@@ -2046,6 +2621,60 @@ mod tests {
                 .get("pg-1")
                 .is_some_and(|(s, _)| *s == TaskStatus::Paused));
         }
+
+        ctrl.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replace_task_url_preserves_segments_and_computes_stats() {
+        let dir = std::env::temp_dir().join(format!("swp_rep_{}", new_task_id()));
+        let cfg_store = ConfigStore::new(dir.join("config.toml"));
+        let secrets = SecretStore::new(
+            format!("SwiftPullTestRep-{}", new_task_id()),
+            dir.join("secrets.bin"),
+        );
+        let storage = Storage::open_in_memory().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.rpc_enabled = false;
+        cfg.auto_check_updates = false;
+
+        let ctrl = AppController::new_with_deps(storage, cfg_store, secrets, cfg).unwrap();
+
+        let mut task = DownloadTask::from_request(
+            "rep-1".into(),
+            DownloadRequest::new("https://expired.example.com/old.bin", dir.clone()),
+        );
+        task.status = TaskStatus::Failed;
+        task.downloaded_bytes = 512_000;
+        task.total_bytes = Some(1_024_000);
+        task.peak_speed_bps = 8_000_000;
+        task.segments = vec![core_model::SegmentState {
+            index: 0,
+            start: 0,
+            end: 511_999,
+            downloaded: 512_000,
+            status: core_model::SegmentStatus::Done,
+        }];
+        {
+            let mut st = ctrl.state.write();
+            st.tasks.insert(task.id.clone(), task);
+        }
+
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.stats.total_downloaded_bytes, 512_000);
+        assert_eq!(snap.stats.peak_speed_bps, 8_000_000);
+
+        ctrl.replace_task_url(
+            &"rep-1".to_string(),
+            "https://fresh.example.com/new.bin".into(),
+            None,
+        )
+        .unwrap();
+        let after = ctrl.snapshot().tasks.into_iter().find(|t| t.id == "rep-1").unwrap();
+        assert_eq!(after.url, "https://fresh.example.com/new.bin");
+        assert_eq!(after.segments.len(), 1);
+        assert_eq!(after.downloaded_bytes, 512_000);
 
         ctrl.shutdown();
         let _ = fs::remove_dir_all(dir);

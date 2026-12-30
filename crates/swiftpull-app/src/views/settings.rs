@@ -377,7 +377,227 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                 })),
                         ),
                 )
-                .child(labeled("GitHub Release 镜像前缀（逗号分隔）", Input::new(&app.cfg_github_mirrors_input), cx)),
+                .child(labeled("GitHub Release 镜像前缀（逗号分隔）", Input::new(&app.cfg_github_mirrors_input), cx))
+                .child(labeled("本地出站网卡绑定 IP（可选，留空自动）", Input::new(&app.cfg_bind_iface_input), cx)),
+        )
+        // Desktop Integration, Wake Lock, Game Mode, Tracker Sync & Post-Completion Automation
+        .child(
+            theme_glass::glass_card(dark, mat)
+                .gap_2p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("桌面自动化、游戏降速、SSD 缓存与 100+ Tracker"),
+                        )
+                        .child(
+                            Button::new("cfg-sync-trackers")
+                                .outline()
+                                .small()
+                                .loading(app.tracker_syncing)
+                                .icon(IconName::RefreshCw)
+                                .label(format!(
+                                    "同步 100+ 公共 Tracker（已缓存 {}）",
+                                    app.snapshot.config.cached_trackers.len()
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sync_trackers_ui(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_4()
+                        .flex_wrap()
+                        .child(
+                            Switch::new("cfg-tray")
+                                .label("托盘常驻")
+                                .checked(app.cfg_minimize_to_tray)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_minimize_to_tray = *v;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-autolaunch")
+                                .label("开机自启")
+                                .checked(app.cfg_auto_launch)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_auto_launch = *v;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-wakelock")
+                                .label("下载防休眠 (WakeLock)")
+                                .checked(app.cfg_prevent_sleep)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_prevent_sleep = *v;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-clip-mon")
+                                .label("剪贴板智能监听")
+                                .checked(app.cfg_clipboard_monitor)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_clipboard_monitor = *v;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-gamemode")
+                                .label("全屏游戏自动降速")
+                                .checked(app.cfg_auto_game_mode)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_auto_game_mode = *v;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-unzip")
+                                .label("自动解压 .zip")
+                                .checked(app.cfg_auto_extract)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_auto_extract = *v;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-del-zip")
+                                .label("解压后删原包")
+                                .checked(app.cfg_delete_archive)
+                                .on_change(cx.listener(|this, v, _, cx| {
+                                    this.cfg_delete_archive = *v;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_end()
+                        .child(labeled("高速 SSD 临时缓存目录（可选，下完自动移至保存目录）", Input::new(&app.cfg_staging_dir_input), cx))
+                        .child(
+                            Button::new("cfg-pick-staging")
+                                .outline()
+                                .icon(IconName::FolderOpen)
+                                .label("浏览")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let target = this.cfg_staging_dir_input.clone();
+                                    this.pick_folder_into_input(target, "选择 SSD 临时缓存目录", window, cx);
+                                })),
+                        )
+                        .child(labeled("游戏模式限速 KB/s", Input::new(&app.cfg_game_limit_input), cx)),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("全部下载完成后动作:"),
+                        )
+                        .children(core_model::PostQueueAction::ALL.into_iter().map(|act| {
+                            let active = app.cfg_post_queue_action == act;
+                            Button::new(SharedString::from(format!("pqa-{act:?}")))
+                                .small()
+                                .when(active, |b| b.primary())
+                                .when(!active, |b| b.ghost())
+                                .label(act.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cfg_post_queue_action = act;
+                                    cx.notify();
+                                }))
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(labeled("完成后 Webhook POST URL（飞书/钉钉/Telegram 等）", Input::new(&app.cfg_webhook_input), cx))
+                        .child(labeled("完成后自定义命令（可用 {file} 占位符）", Input::new(&app.cfg_post_cmd_input), cx)),
+                ),
+        )
+        // Site Rules & WebDAV
+        .child(
+            theme_glass::glass_card(dark, mat)
+                .gap_2p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("站点专属规则 & WebDAV 远程归档"),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_end()
+                        .child(labeled("域名匹配（如 *.quark.cn / github.com）", Input::new(&app.cfg_rule_domain_input), cx))
+                        .child(labeled("专属保存目录（可选）", Input::new(&app.cfg_rule_dir_input), cx))
+                        .child(
+                            Button::new("cfg-add-rule")
+                                .outline()
+                                .icon(IconName::Plus)
+                                .label("添加直连规则")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_site_rule_ui(window, cx);
+                                })),
+                        ),
+                )
+                .children(app.snapshot.config.site_rules.clone().into_iter().enumerate().map(|(i, rule)| {
+                    let rid = rule.id.clone();
+                    theme_glass::glass_row(dark, mat)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!(
+                                    "{} · {} · 目录: {}",
+                                    rule.domain_pattern,
+                                    rule.proxy_mode.label(),
+                                    rule.save_dir
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "默认".into())
+                                )),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("del-rule-{i}")))
+                                .ghost()
+                                .small()
+                                .icon(IconName::Trash)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut cfg = this.controller.config();
+                                    cfg.site_rules.retain(|r| r.id != rid);
+                                    let _ = this.controller.save_config(cfg);
+                                    this.snapshot = this.controller.snapshot();
+                                    this.notify_msg("已删除站点规则", false, cx);
+                                })),
+                        )
+                }))
+                .child(
+                    Switch::new("cfg-webdav-enable")
+                        .label("下载完成后自动上传归档至 WebDAV / NAS")
+                        .checked(app.cfg_webdav_enabled)
+                        .on_change(cx.listener(|this, v, _, cx| {
+                            this.cfg_webdav_enabled = *v;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(labeled("WebDAV URL", Input::new(&app.cfg_webdav_url_input), cx))
+                        .child(labeled("用户名", Input::new(&app.cfg_webdav_user_input), cx))
+                        .child(labeled("密码", Input::new(&app.cfg_webdav_pass_input), cx)),
+                ),
         )
         // RPC Server
         .child(
@@ -386,23 +606,38 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("本地 RPC 接收服务"),
+                        .child("本地 RPC 接收服务 & 局域网远程投递"),
                 )
                 .child(
-                    Switch::new("cfg-rpc-enable")
-                        .label("启用本地 RPC 桥接服务（用于接收 LinkSwift 推送）")
-                        .checked(app.cfg_rpc_enabled)
-                        .on_change(cx.listener(|this, val, _, cx| {
-                            this.cfg_rpc_enabled = *val;
-                            cx.notify();
-                        })),
+                    h_flex()
+                        .gap_4()
+                        .flex_wrap()
+                        .child(
+                            Switch::new("cfg-rpc-enable")
+                                .label("启用本地 RPC / MCP 桥接服务")
+                                .checked(app.cfg_rpc_enabled)
+                                .on_change(cx.listener(|this, val, _, cx| {
+                                    this.cfg_rpc_enabled = *val;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("cfg-drop-enable")
+                                .label("开启手机扫码投递（监听局域网）")
+                                .checked(app.cfg_remote_drop)
+                                .on_change(cx.listener(|this, val, _, cx| {
+                                    this.cfg_remote_drop = *val;
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .child(
                     h_flex()
                         .gap_3()
                         .child(labeled("监听地址", Input::new(&app.cfg_rpc_host_input), cx))
                         .child(labeled("端口", Input::new(&app.cfg_rpc_port_input), cx))
-                        .child(labeled("RPC 密钥（可选）", Input::new(&app.cfg_rpc_secret_input), cx)),
+                        .child(labeled("RPC 密钥（可选）", Input::new(&app.cfg_rpc_secret_input), cx))
+                        .child(labeled("远程投递 PIN 码", Input::new(&app.cfg_drop_pin_input), cx)),
                 ),
         )
         .child(

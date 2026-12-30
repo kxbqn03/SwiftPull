@@ -1,12 +1,13 @@
+pub mod media;
 pub mod sidecar;
 pub use sidecar::{ManagedEngineKind, SidecarManager};
 
 use base64::Engine as _;
 use chrono::Utc;
 use core_model::{
-    AppConfig, AppResult, BackendHealth, BackendKind, DownloadRequest, GopeedEndpointConfig,
-    IdmConfig, RpcEndpointConfig, SwiftPullError, TaskStatus, extract_magnet_info_hash,
-    is_magnet_url, is_metalink_target, is_torrent_target,
+    AppConfig, AppResult, BackendHealth, BackendKind, BtFileItem, BtPeerInfo, DownloadRequest,
+    GopeedEndpointConfig, IdmConfig, RpcEndpointConfig, SwiftPullError, TaskStatus,
+    extract_magnet_info_hash, is_magnet_url, is_metalink_target, is_torrent_target,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -329,6 +330,119 @@ impl Aria2Adapter {
         for gid in gids_to_purge {
             self.force_remove_and_purge(&gid).await;
         }
+    }
+
+    pub async fn get_files(&self, gid: &str) -> AppResult<Vec<BtFileItem>> {
+        let res = self.call_rpc("aria2.getFiles", vec![json!(gid)]).await?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.as_array() {
+            for item in arr {
+                let index = item
+                    .get("index")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let path = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let length = item
+                    .get("length")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let completed_length = item
+                    .get("completedLength")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let selected = item
+                    .get("selected")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "true")
+                    .unwrap_or(true);
+                out.push(BtFileItem {
+                    index,
+                    path,
+                    length,
+                    completed_length,
+                    selected,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_peers(&self, gid: &str) -> AppResult<Vec<BtPeerInfo>> {
+        let res = self.call_rpc("aria2.getPeers", vec![json!(gid)]).await?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.as_array() {
+            for item in arr {
+                let ip = item
+                    .get("ip")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let port = item
+                    .get("port")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let download_speed = item
+                    .get("downloadSpeed")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let upload_speed = item
+                    .get("uploadSpeed")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let seeder = item
+                    .get("seeder")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "true")
+                    .unwrap_or(false);
+                let peer_id = item
+                    .get("peerId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                out.push(BtPeerInfo {
+                    ip,
+                    port,
+                    download_speed,
+                    upload_speed,
+                    seeder,
+                    peer_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn change_option(
+        &self,
+        gid: &str,
+        options: serde_json::Map<String, Value>,
+    ) -> AppResult<()> {
+        let _ = self
+            .call_rpc("aria2.changeOption", vec![json!(gid), Value::Object(options)])
+            .await?;
+        Ok(())
+    }
+
+    pub async fn apply_global_trackers(&self, trackers: &[String]) -> AppResult<()> {
+        if trackers.is_empty() {
+            return Ok(());
+        }
+        let mut opts = serde_json::Map::new();
+        opts.insert("bt-tracker".to_string(), Value::String(trackers.join(",")));
+        let _ = self
+            .call_rpc("aria2.changeGlobalOption", vec![Value::Object(opts)])
+            .await?;
+        Ok(())
     }
 }
 

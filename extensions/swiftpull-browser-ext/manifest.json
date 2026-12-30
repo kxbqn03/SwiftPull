@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "SwiftPull Companion",
+  "version": "0.3.0",
+  "description": "自动接管浏览器大文件下载并透传 Cookie / Referer / User-Agent 至本地 SwiftPull 多线程引擎",
+  "permissions": ["downloads", "cookies", "storage", "notifications"],
+  "host_permissions": ["<all_urls>", "http://127.0.0.1/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SwiftPull 浏览器接管"
+  }
+}

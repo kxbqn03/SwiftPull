@@ -436,6 +436,91 @@ impl SidecarManager {
     pub fn stop_all(&self) {
         self.inner.stop_all();
     }
+
+    pub fn locate_ytdlp_exe(&self) -> Option<PathBuf> {
+        let c1 = self.inner.engines_dir.join("yt-dlp.exe");
+        if c1.exists() {
+            return Some(c1);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let c2 = dir.join("engines").join("yt-dlp.exe");
+                if c2.exists() {
+                    return Some(c2);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn locate_ffmpeg_dir(&self) -> Option<PathBuf> {
+        if self.inner.engines_dir.join("ffmpeg.exe").exists() {
+            return Some(self.inner.engines_dir.clone());
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let eng = dir.join("engines");
+                if eng.join("ffmpeg.exe").exists() {
+                    return Some(eng);
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn ensure_ytdlp_exe(&self, cfg: &AppConfig) -> AppResult<PathBuf> {
+        if let Some(p) = self.locate_ytdlp_exe() {
+            return Ok(p);
+        }
+        fs::create_dir_all(&self.inner.engines_dir)
+            .map_err(|e| SwiftPullError::Io(e.to_string()))?;
+        let target = self.inner.engines_dir.join("yt-dlp.exe");
+        let tmp = target.with_extension("exe.tmp");
+        let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+        let proxy = cfg
+            .proxy_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(detect_local_proxy);
+        let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+        if let Some(p) = proxy {
+            candidates.push((url.to_string(), Some(p)));
+        }
+        for m in &cfg.github_mirrors {
+            let trimmed = m.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                candidates.push((format!("{trimmed}/{url}"), None));
+            }
+        }
+        candidates.push((url.to_string(), None));
+
+        let mut last_err = String::new();
+        for (cand_url, cand_proxy) in candidates {
+            let mut cb = Client::builder().timeout(Duration::from_secs(120));
+            if let Some(p) = cand_proxy.as_deref() {
+                if let Ok(px) = Proxy::all(p) {
+                    cb = cb.proxy(px);
+                }
+            }
+            let Ok(client) = cb.build() else {
+                continue;
+            };
+            match download_to_file(&client, &cand_url, &tmp).await {
+                Ok(()) => {
+                    fs::rename(&tmp, &target).map_err(|e| SwiftPullError::Io(e.to_string()))?;
+                    return Ok(target);
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    last_err = e.to_string();
+                }
+            }
+        }
+        Err(SwiftPullError::Backend {
+            backend: "yt-dlp".into(),
+            message: format!("自动下载 yt-dlp.exe 失败: {last_err}"),
+        })
+    }
 }
 
 pub fn endpoint_port(kind: ManagedEngineKind, cfg: &AppConfig) -> u16 {

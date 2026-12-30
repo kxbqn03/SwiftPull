@@ -574,6 +574,16 @@ pub struct DownloadTask {
     pub route_reason: Option<String>,
     #[serde(default)]
     pub auto_failover_count: u8,
+    #[serde(default = "default_queue_id")]
+    pub queue_id: String,
+    #[serde(default)]
+    pub bt_selected_files: Option<String>,
+    #[serde(default)]
+    pub bt_sequential: bool,
+    #[serde(skip)]
+    pub is_dead_magnet: bool,
+    #[serde(skip)]
+    pub waiting_network: bool,
     pub proxy: Option<String>,
     pub expected_hash: Option<HashSpec>,
     pub status: TaskStatus,
@@ -624,6 +634,11 @@ impl DownloadTask {
             priority: 0,
             route_reason: None,
             auto_failover_count: 0,
+            queue_id: default_queue_id(),
+            bt_selected_files: None,
+            bt_sequential: false,
+            is_dead_magnet: false,
+            waiting_network: false,
             proxy: req.proxy,
             expected_hash: req.expected_hash,
             status: TaskStatus::Queued,
@@ -775,6 +790,348 @@ fn default_true() -> bool {
     true
 }
 
+fn default_queue_id() -> String {
+    "default".to_string()
+}
+
+fn default_game_limit_kbps() -> u64 {
+    2048
+}
+
+fn default_remote_drop_pin() -> String {
+    "2026".to_string()
+}
+
+fn default_queues() -> Vec<DownloadQueueConfig> {
+    vec![
+        DownloadQueueConfig {
+            id: "default".to_string(),
+            name: "默认队列".to_string(),
+            max_concurrent: 3,
+            speed_limit_kbps: 0,
+            schedule_start_hour: None,
+            schedule_end_hour: None,
+            enabled: true,
+        },
+        DownloadQueueConfig {
+            id: "night".to_string(),
+            name: "夜间队列 (01-07点)".to_string(),
+            max_concurrent: 5,
+            speed_limit_kbps: 0,
+            schedule_start_hour: Some(1),
+            schedule_end_hour: Some(7),
+            enabled: true,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostQueueAction {
+    #[default]
+    NotifyOnly,
+    None,
+    OpenFolder,
+    SleepPc,
+    ShutdownPc,
+}
+
+impl PostQueueAction {
+    pub const ALL: [PostQueueAction; 5] = [
+        Self::NotifyOnly,
+        Self::None,
+        Self::OpenFolder,
+        Self::SleepPc,
+        Self::ShutdownPc,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PostQueueAction::NotifyOnly => "系统通知",
+            PostQueueAction::None => "无动作",
+            PostQueueAction::OpenFolder => "打开目录",
+            PostQueueAction::SleepPc => "完成后休眠",
+            PostQueueAction::ShutdownPc => "完成后关机",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteProxyMode {
+    #[default]
+    Auto,
+    Direct,
+    ForceProxy,
+}
+
+impl SiteProxyMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SiteProxyMode::Auto => "自动",
+            SiteProxyMode::Direct => "强制直连",
+            SiteProxyMode::ForceProxy => "强制代理",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteRule {
+    pub id: String,
+    pub domain_pattern: String,
+    pub backend: Option<BackendKind>,
+    pub threads: Option<u8>,
+    #[serde(default)]
+    pub proxy_mode: SiteProxyMode,
+    pub save_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadQueueConfig {
+    pub id: String,
+    pub name: String,
+    pub max_concurrent: usize,
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
+    pub schedule_start_hour: Option<u8>,
+    pub schedule_end_hour: Option<u8>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssFeedConfig {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub keyword_filter: String,
+    pub save_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParserPluginRule {
+    pub name: String,
+    pub domain_pattern: String,
+    pub mirror_prefix: Option<String>,
+    #[serde(default)]
+    pub force_direct: bool,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DownloadStats {
+    pub total_downloaded_bytes: u64,
+    pub completed_count: usize,
+    pub failed_count: usize,
+    pub active_count: usize,
+    pub peak_speed_bps: u64,
+    pub by_backend: Vec<(BackendKind, usize, u64)>,
+    pub by_category: Vec<(TaskCategory, usize, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtFileItem {
+    pub index: u32,
+    pub path: String,
+    pub length: u64,
+    pub completed_length: u64,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtPeerInfo {
+    pub ip: String,
+    pub port: u16,
+    pub download_speed: u64,
+    pub upload_speed: u64,
+    pub seeder: bool,
+    pub peer_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaFormatItem {
+    pub format_id: String,
+    pub ext: String,
+    pub resolution: String,
+    pub filesize: Option<u64>,
+    pub vcodec: String,
+    pub acodec: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaProbeResult {
+    pub url: String,
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub thumbnail: Option<String>,
+    pub formats: Vec<MediaFormatItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SniffedResource {
+    pub url: String,
+    pub filename: String,
+    pub category: TaskCategory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentSearchResult {
+    pub title: String,
+    pub magnet: String,
+    pub size_bytes: u64,
+    pub seeders: u32,
+    pub leechers: u32,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WebDavConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+pub fn is_m3u8_url(input: &str) -> bool {
+    let lower = input.trim().to_ascii_lowercase();
+    let base = lower.split('?').next().unwrap_or(&lower);
+    (lower.starts_with("http://") || lower.starts_with("https://")) && base.ends_with(".m3u8")
+}
+
+pub fn is_huggingface_url(input: &str) -> bool {
+    let lower = input.trim().to_ascii_lowercase();
+    lower.contains("huggingface.co/") || lower.contains("hf.co/")
+}
+
+pub fn is_video_site_url(input: &str) -> bool {
+    let lower = input.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    let hosts = [
+        "youtube.com/",
+        "youtu.be/",
+        "bilibili.com/video/",
+        "b23.tv/",
+        "vimeo.com/",
+        "twitch.tv/",
+        "douyin.com/",
+        "tiktok.com/",
+        "x.com/",
+        "twitter.com/",
+    ];
+    hosts.iter().any(|h| lower.contains(h))
+}
+
+pub fn match_site_rule<'a>(url: &str, rules: &'a [SiteRule]) -> Option<&'a SiteRule> {
+    let lower = url.to_ascii_lowercase();
+    let host = lower
+        .split("://")
+        .nth(1)
+        .unwrap_or(&lower)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    rules.iter().find(|r| {
+        if !r.enabled {
+            return false;
+        }
+        let pat = r.domain_pattern.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            return false;
+        }
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            host == suffix || host.ends_with(&format!(".{suffix}"))
+        } else {
+            host == pat || host.ends_with(&format!(".{pat}")) || lower.contains(&pat)
+        }
+    })
+}
+
+pub fn is_within_schedule(start_hour: Option<u8>, end_hour: Option<u8>, cur_hour: u8) -> bool {
+    match (start_hour, end_hour) {
+        (Some(s), Some(e)) => {
+            let s = s % 24;
+            let e = e % 24;
+            let c = cur_hour % 24;
+            if s <= e {
+                c >= s && c < e
+            } else {
+                c >= s || c < e
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Returns available free bytes on the volume containing `path` (Windows native Win32 API).
+pub fn check_disk_free_bytes(path: &std::path::Path) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+        }
+        let mut target = path.to_path_buf();
+        while !target.exists() {
+            if !target.pop() {
+                break;
+            }
+        }
+        if target.as_os_str().is_empty() {
+            return None;
+        }
+        let wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut total_free)
+        };
+        if ok != 0 {
+            Some(avail)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GlassMaterial {
@@ -827,6 +1184,48 @@ pub struct AppConfig {
     pub auto_categorize: bool,
     #[serde(default = "default_true")]
     pub auto_failover: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub auto_launch: bool,
+    #[serde(default = "default_true")]
+    pub prevent_sleep: bool,
+    #[serde(default)]
+    pub clipboard_monitor: bool,
+    #[serde(default = "default_true")]
+    pub auto_game_mode: bool,
+    #[serde(default = "default_game_limit_kbps")]
+    pub game_mode_limit_kbps: u64,
+    #[serde(default)]
+    pub staging_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub auto_extract_archives: bool,
+    #[serde(default)]
+    pub delete_archive_after_extract: bool,
+    #[serde(default)]
+    pub post_queue_action: PostQueueAction,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub post_download_cmd: Option<String>,
+    #[serde(default)]
+    pub bind_interface: Option<String>,
+    #[serde(default = "default_true")]
+    pub tracker_sync_enabled: bool,
+    #[serde(default)]
+    pub cached_trackers: Vec<String>,
+    #[serde(default)]
+    pub remote_drop_enabled: bool,
+    #[serde(default = "default_remote_drop_pin")]
+    pub remote_drop_pin: String,
+    #[serde(default)]
+    pub site_rules: Vec<SiteRule>,
+    #[serde(default = "default_queues")]
+    pub queues: Vec<DownloadQueueConfig>,
+    #[serde(default)]
+    pub rss_feeds: Vec<RssFeedConfig>,
+    #[serde(default)]
+    pub webdav: WebDavConfig,
     #[serde(default = "default_github_mirrors")]
     pub github_mirrors: Vec<String>,
     pub aria2: RpcEndpointConfig,
@@ -861,6 +1260,27 @@ impl Default for AppConfig {
             smart_routing: true,
             auto_categorize: true,
             auto_failover: true,
+            minimize_to_tray: true,
+            auto_launch: false,
+            prevent_sleep: true,
+            clipboard_monitor: false,
+            auto_game_mode: true,
+            game_mode_limit_kbps: default_game_limit_kbps(),
+            staging_dir: None,
+            auto_extract_archives: false,
+            delete_archive_after_extract: false,
+            post_queue_action: PostQueueAction::NotifyOnly,
+            webhook_url: None,
+            post_download_cmd: None,
+            bind_interface: None,
+            tracker_sync_enabled: true,
+            cached_trackers: Vec::new(),
+            remote_drop_enabled: false,
+            remote_drop_pin: default_remote_drop_pin(),
+            site_rules: Vec::new(),
+            queues: default_queues(),
+            rss_feeds: Vec::new(),
+            webdav: WebDavConfig::default(),
             github_mirrors: default_github_mirrors(),
             aria2: RpcEndpointConfig {
                 url: "http://127.0.0.1:6800/jsonrpc".to_string(),
@@ -1214,5 +1634,35 @@ mod tests {
         std::fs::write(dir.join("setup (1).exe"), b"2").unwrap();
         assert_eq!(unique_filename_in_dir(&dir, "setup.exe"), "setup (2).exe");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn matches_site_rules_schedules_and_disk_space() {
+        let rules = vec![SiteRule {
+            id: "r1".into(),
+            domain_pattern: "*.quark.cn".into(),
+            backend: Some(BackendKind::Native),
+            threads: Some(128),
+            proxy_mode: SiteProxyMode::Direct,
+            save_dir: Some(PathBuf::from("D:\\Quark")),
+            speed_limit_kbps: 0,
+            headers: HashMap::new(),
+            enabled: true,
+        }];
+        assert!(match_site_rule("https://dl-pc.pds.quark.cn/file.zip", &rules).is_some());
+        assert!(match_site_rule("https://github.com/a/b", &rules).is_none());
+
+        assert!(is_within_schedule(Some(1), Some(7), 3));
+        assert!(!is_within_schedule(Some(1), Some(7), 14));
+        assert!(is_within_schedule(Some(22), Some(6), 23));
+        assert!(is_within_schedule(Some(22), Some(6), 2));
+        assert!(!is_within_schedule(Some(22), Some(6), 12));
+
+        assert!(is_m3u8_url("https://cdn.example.com/live/index.m3u8?token=abc"));
+        assert!(is_huggingface_url("https://huggingface.co/meta-llama/Llama-3/resolve/main/model.safetensors"));
+        assert!(is_video_site_url("https://www.bilibili.com/video/BV1xx411c7mD"));
+
+        let free = check_disk_free_bytes(&std::env::temp_dir());
+        assert!(free.unwrap_or(0) > 0);
     }
 }

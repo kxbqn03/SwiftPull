@@ -85,7 +85,10 @@ impl Storage {
                 category TEXT NOT NULL DEFAULT 'other',
                 priority INTEGER NOT NULL DEFAULT 0,
                 route_reason TEXT,
-                auto_failover_count INTEGER NOT NULL DEFAULT 0
+                auto_failover_count INTEGER NOT NULL DEFAULT 0,
+                queue_id TEXT NOT NULL DEFAULT 'default',
+                bt_selected_files TEXT,
+                bt_sequential INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS segments (
@@ -133,6 +136,9 @@ impl Storage {
             ("priority", "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"),
             ("route_reason", "ALTER TABLE tasks ADD COLUMN route_reason TEXT"),
             ("auto_failover_count", "ALTER TABLE tasks ADD COLUMN auto_failover_count INTEGER NOT NULL DEFAULT 0"),
+            ("queue_id", "ALTER TABLE tasks ADD COLUMN queue_id TEXT NOT NULL DEFAULT 'default'"),
+            ("bt_selected_files", "ALTER TABLE tasks ADD COLUMN bt_selected_files TEXT"),
+            ("bt_sequential", "ALTER TABLE tasks ADD COLUMN bt_sequential INTEGER NOT NULL DEFAULT 0"),
         ];
         for (col, sql) in migrations {
             if !existing_cols.contains(col) {
@@ -167,8 +173,9 @@ impl Storage {
                 backend, origin, proxy, expected_hash_json, status, total_bytes,
                 downloaded_bytes, speed_bps, eta_secs, active_threads, etag,
                 last_modified, range_supported, external_gid, error, created_at, updated_at,
-                category, priority, route_reason, auto_failover_count
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                category, priority, route_reason, auto_failover_count,
+                queue_id, bt_selected_files, bt_sequential
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 mirror_urls_json = excluded.mirror_urls_json,
@@ -195,7 +202,10 @@ impl Storage {
                 category = excluded.category,
                 priority = excluded.priority,
                 route_reason = excluded.route_reason,
-                auto_failover_count = excluded.auto_failover_count
+                auto_failover_count = excluded.auto_failover_count,
+                queue_id = excluded.queue_id,
+                bt_selected_files = excluded.bt_selected_files,
+                bt_sequential = excluded.bt_sequential
             ",
             params![
                 task.id,
@@ -226,6 +236,9 @@ impl Storage {
                 task.priority as i64,
                 task.route_reason,
                 task.auto_failover_count as i64,
+                task.queue_id,
+                task.bt_selected_files,
+                if task.bt_sequential { 1i64 } else { 0i64 },
             ],
         )
         .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
@@ -304,7 +317,8 @@ impl Storage {
                             backend, origin, proxy, expected_hash_json, status, total_bytes,
                             downloaded_bytes, speed_bps, eta_secs, active_threads, etag,
                             last_modified, range_supported, external_gid, error, created_at, updated_at,
-                            category, priority, route_reason, auto_failover_count
+                            category, priority, route_reason, auto_failover_count,
+                            queue_id, bt_selected_files, bt_sequential
                      FROM tasks WHERE id = ?1",
                 )
                 .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
@@ -329,7 +343,8 @@ impl Storage {
                             backend, origin, proxy, expected_hash_json, status, total_bytes,
                             downloaded_bytes, speed_bps, eta_secs, active_threads, etag,
                             last_modified, range_supported, external_gid, error, created_at, updated_at,
-                            category, priority, route_reason, auto_failover_count
+                            category, priority, route_reason, auto_failover_count,
+                            queue_id, bt_selected_files, bt_sequential
                      FROM tasks ORDER BY created_at DESC",
                 )
                 .map_err(|e| SwiftPullError::Storage(e.to_string()))?;
@@ -434,6 +449,9 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
     let priority: i32 = row.get::<_, i64>(25)? as i32;
     let route_reason: Option<String> = row.get(26)?;
     let auto_failover_count: u8 = row.get::<_, i64>(27)? as u8;
+    let queue_id: String = row.get::<_, String>(28).unwrap_or_else(|_| "default".to_string());
+    let bt_selected_files: Option<String> = row.get(29).ok().flatten();
+    let bt_sequential: bool = row.get::<_, i64>(30).unwrap_or(0) != 0;
 
     Ok(DownloadTask {
         id: row.get(0)?,
@@ -449,6 +467,11 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
         priority,
         route_reason,
         auto_failover_count,
+        queue_id,
+        bt_selected_files,
+        bt_sequential,
+        is_dead_magnet: false,
+        waiting_network: false,
         proxy: row.get(9)?,
         expected_hash,
         status,

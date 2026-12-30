@@ -1,6 +1,6 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -28,6 +28,9 @@ pub trait RpcHost: Send + Sync + 'static {
     fn default_save_dir(&self) -> PathBuf;
     fn default_threads(&self) -> u8;
     fn default_backend(&self) -> BackendKind;
+    fn remote_drop_pin(&self) -> String {
+        "2026".to_string()
+    }
 }
 
 #[derive(Clone)]
@@ -77,6 +80,9 @@ pub async fn start_rpc_server(
         .route("/api/v1/info", get(gopeed_info_handler))
         .route("/api/v1/tasks", post(gopeed_create_task_handler).get(gopeed_list_tasks_handler))
         .route("/client/{id}", post(linkswift_idm_handler))
+        .route("/mcp", post(mcp_handler))
+        .route("/drop", get(remote_drop_page_handler))
+        .route("/api/v1/drop", post(remote_drop_submit_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -103,7 +109,9 @@ async fn health_handler() -> Json<Value> {
         "protocols": {
             "aria2_jsonrpc": "/jsonrpc",
             "gopeed_rest": "/api/v1/tasks",
-            "linkswift_idm": "/client/{id}"
+            "linkswift_idm": "/client/{id}",
+            "mcp": "/mcp",
+            "remote_drop": "/drop"
         }
     }))
 }
@@ -622,6 +630,273 @@ pub fn parse_linkswift_idm_payload(body: &str) -> Result<ParsedIdmMessage, Strin
     })
 }
 
+async fn mcp_handler(State(state): State<ServerState>, Json(payload): Json<Value>) -> Json<Value> {
+    let id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = payload.get("params").cloned().unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": { "name": "swiftpull-mcp", "version": core_model::APP_VERSION },
+                "capabilities": { "tools": {} }
+            }
+        })),
+        "tools/list" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "swiftpull_add_download",
+                        "description": "Add a download URL, magnet link, or .torrent path to SwiftPull",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "url": { "type": "string" },
+                                "filename": { "type": "string" },
+                                "save_dir": { "type": "string" }
+                            },
+                            "required": ["url"]
+                        }
+                    },
+                    {
+                        "name": "swiftpull_list_tasks",
+                        "description": "List all download tasks and their live speed/progress",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "swiftpull_pause_task",
+                        "description": "Pause a download task by task_id",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "task_id": { "type": "string" } },
+                            "required": ["task_id"]
+                        }
+                    },
+                    {
+                        "name": "swiftpull_resume_task",
+                        "description": "Resume a paused or failed task by task_id",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "task_id": { "type": "string" } },
+                            "required": ["task_id"]
+                        }
+                    },
+                    {
+                        "name": "swiftpull_remove_task",
+                        "description": "Remove a task by task_id",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "task_id": { "type": "string" } },
+                            "required": ["task_id"]
+                        }
+                    },
+                    {
+                        "name": "swiftpull_get_stats",
+                        "description": "Get live download speed, active/queued/completed counts",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    }
+                ]
+            }
+        })),
+        "tools/call" => {
+            let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+            let out: Result<Value, String> = match tool {
+                "swiftpull_add_download" => {
+                    let url = args
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if url.is_empty() {
+                        Err("missing url".into())
+                    } else {
+                        let save_dir = args
+                            .get("save_dir")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| state.host.default_save_dir());
+                        let mut req = DownloadRequest::new(url.clone(), save_dir);
+                        req.filename = args
+                            .get("filename")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToOwned::to_owned);
+                        req.threads = state.host.default_threads();
+                        req.backend = state.host.default_backend();
+                        state.host.submit_request(req).map(|tid| {
+                            state.host.record_push_log(IncomingPushLog {
+                                id: new_task_id(),
+                                protocol: "MCP AI Agent".to_string(),
+                                origin: SourceOrigin::Manual,
+                                filename: infer_filename_from_url(&url),
+                                url,
+                                task_id: Some(tid.clone()),
+                                status: "已接收".to_string(),
+                                created_at: Utc::now(),
+                            });
+                            json!({ "task_id": tid })
+                        })
+                    }
+                }
+                "swiftpull_list_tasks" => {
+                    let items: Vec<Value> = state
+                        .host
+                        .list_tasks()
+                        .into_iter()
+                        .map(|t| {
+                            json!({
+                                "id": t.id,
+                                "filename": t.filename,
+                                "status": t.status.label(),
+                                "backend": t.backend.short_label(),
+                                "progress_pct": (t.progress_ratio() * 100.0),
+                                "speed_bps": t.speed_bps,
+                                "disk_write_bps": t.disk_write_bps,
+                                "downloaded_bytes": t.downloaded_bytes,
+                                "total_bytes": t.total_bytes
+                            })
+                        })
+                        .collect();
+                    Ok(json!({ "tasks": items }))
+                }
+                "swiftpull_pause_task" => {
+                    let tid = args.get("task_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    state.host.pause_task(&tid).map(|_| json!({ "ok": true }))
+                }
+                "swiftpull_resume_task" => {
+                    let tid = args.get("task_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    state.host.resume_task(&tid).map(|_| json!({ "ok": true }))
+                }
+                "swiftpull_remove_task" => {
+                    let tid = args.get("task_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    state.host.remove_task(&tid).map(|_| json!({ "ok": true }))
+                }
+                "swiftpull_get_stats" => {
+                    let tasks = state.host.list_tasks();
+                    let active = tasks.iter().filter(|t| t.status.is_active()).count();
+                    let queued = tasks.iter().filter(|t| t.status == TaskStatus::Queued).count();
+                    let done = tasks.iter().filter(|t| t.status == TaskStatus::Completed).count();
+                    let speed: u64 = tasks.iter().map(|t| t.speed_bps).sum();
+                    Ok(json!({
+                        "total_tasks": tasks.len(),
+                        "active": active,
+                        "queued": queued,
+                        "completed": done,
+                        "total_speed_bps": speed
+                    }))
+                }
+                _ => Err(format!("unknown tool: {tool}")),
+            };
+            match out {
+                Ok(data) => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": data.to_string() }]
+                    }
+                })),
+                Err(msg) => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": msg }]
+                    }
+                })),
+            }
+        }
+        _ => Json(rpc_err(id, -32601, &format!("unsupported mcp method: {method}"))),
+    }
+}
+
+async fn remote_drop_page_handler() -> Html<&'static str> {
+    Html(r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>SwiftPull 手机远程投递</title>
+<style>
+body{margin:0;padding:20px;font-family:-apple-system,BlinkMacSystemFont,"Microsoft YaHei UI",sans-serif;background:#0b1120;color:#e2e8f0}
+.card{max-width:480px;margin:0 auto;padding:20px;border-radius:18px;background:rgba(15,23,42,.88);border:1px solid rgba(255,255,255,.12)}
+h2{margin:0 0 8px;color:#38bdf8;font-size:20px}
+p{margin:0 0 14px;font-size:13px;color:#94a3b8}
+textarea,input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:14px;margin-bottom:10px}
+button{width:100%;padding:12px;border:0;border-radius:10px;background:linear-gradient(90deg,#0ea5e9,#6366f1);color:#fff;font-weight:600;font-size:15px}
+#msg{margin-top:12px;font-size:13px;color:#34d399}
+</style>
+</head>
+<body>
+<div class="card">
+<h2>SwiftPull 远程投递</h2>
+<p>粘贴直链、磁力链接、.torrent 或网盘分享文字，一键发送到电脑下载</p>
+<textarea id="url" rows="4" placeholder="粘贴下载链接或磁力链接..."></textarea>
+<input id="pin" type="password" placeholder="输入投递 PIN 码"/>
+<button onclick="send()">发送到电脑 SwiftPull</button>
+<div id="msg"></div>
+</div>
+<script>
+async function send(){
+  const url=document.getElementById('url').value.trim();
+  const pin=document.getElementById('pin').value.trim();
+  if(!url){document.getElementById('msg').textContent='请先粘贴链接';return;}
+  const r=await fetch('/api/v1/drop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,pin})});
+  const d=await r.json();
+  document.getElementById('msg').textContent=d.ok?('已推送任务: '+d.task_id):('失败: '+d.error);
+  if(d.ok) document.getElementById('url').value='';
+}
+</script>
+</body>
+</html>"#)
+}
+
+async fn remote_drop_submit_handler(
+    State(state): State<ServerState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let pin = payload.get("pin").and_then(Value::as_str).unwrap_or("").trim();
+    let expected = state.host.remote_drop_pin();
+    if !expected.trim().is_empty() && pin != expected.trim() {
+        return Json(json!({ "ok": false, "error": "PIN 码不正确" }));
+    }
+    let url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if url.is_empty() {
+        return Json(json!({ "ok": false, "error": "链接不能为空" }));
+    }
+    let mut req = DownloadRequest::new(url.clone(), state.host.default_save_dir());
+    req.threads = state.host.default_threads();
+    req.backend = state.host.default_backend();
+    match state.host.submit_request(req) {
+        Ok(tid) => {
+            state.host.record_push_log(IncomingPushLog {
+                id: new_task_id(),
+                protocol: "Remote Drop".to_string(),
+                origin: SourceOrigin::Manual,
+                filename: infer_filename_from_url(&url),
+                url,
+                task_id: Some(tid.clone()),
+                status: "已接收".to_string(),
+                created_at: Utc::now(),
+            });
+            Json(json!({ "ok": true, "task_id": tid }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,6 +1039,65 @@ mod tests {
         assert_eq!(submitted[2].filename.as_deref(), Some("中文资料.pdf"));
         assert_eq!(submitted[2].headers.get("Cookie").map(String::as_str), Some("k=v"));
         assert_eq!(submitted[2].headers.get("Referer").map(String::as_str), Some("https://pan.baidu.com"));
+        drop(submitted);
+
+        // 5. MCP Server initialize + tools/list + tools/call
+        let mcp_init: Value = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({ "jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mcp_init["result"]["serverInfo"]["name"], "swiftpull-mcp");
+
+        let mcp_call: Value = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "swiftpull_add_download",
+                    "arguments": { "url": "https://example.com/mcp-file.zip" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(mcp_call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("gid-4"));
+
+        // 6. Remote Drop PIN auth & submit
+        let drop_bad: Value = client
+            .post(format!("{base}/api/v1/drop"))
+            .json(&json!({ "url": "https://example.com/mob.zip", "pin": "0000" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(drop_bad["ok"], false);
+
+        let drop_ok: Value = client
+            .post(format!("{base}/api/v1/drop"))
+            .json(&json!({ "url": "https://example.com/mob.zip", "pin": "2026" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(drop_ok["ok"], true);
+        assert_eq!(drop_ok["task_id"], "gid-5");
 
         handle.stop();
     }

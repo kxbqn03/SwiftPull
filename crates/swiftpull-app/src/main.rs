@@ -3,7 +3,9 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod mini_widget;
 mod theme_glass;
+mod tray_win;
 mod views;
 
 use app::SwiftPullApp;
@@ -56,9 +58,10 @@ fn main() {
                 ..Default::default()
             };
 
+            let tray_rx = tray_win::start_system_tray();
             let ctrl = controller_for_app.clone();
             gpui_kit::open_window(window_options, cx, move |window, cx| {
-                cx.new(|cx| SwiftPullApp::new(ctrl.clone(), window, cx))
+                cx.new(|cx| SwiftPullApp::new(ctrl.clone(), tray_rx, window, cx))
             })
             .detach_and_log_err(cx);
         });

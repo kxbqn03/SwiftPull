@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>SwiftPull 接管</title>
+  <style>
+    body { width: 280px; margin: 0; padding: 14px; font-family: "Microsoft YaHei UI", sans-serif; background: #0b1120; color: #e2e8f0; }
+    h3 { margin: 0 0 10px; font-size: 15px; color: #38bdf8; }
+    label { display: block; font-size: 12px; color: #94a3b8; margin-top: 8px; }
+    input[type="text"], input[type="number"] { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; }
+    .row { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; font-size: 13px; }
+    button { width: 100%; margin-top: 12px; padding: 8px; border: 0; border-radius: 8px; background: #0ea5e9; color: #fff; font-weight: 600; cursor: pointer; }
+    #status { margin-top: 8px; font-size: 12px; color: #34d399; }
+  </style>
+</head>
+<body>
+  <h3>SwiftPull 浏览器接管</h3>
+  <div class="row">
+    <span>启用自动接管</span>
+    <input id="enabled" type="checkbox" />
+  </div>
+  <label>SwiftPull 本地接口</label>
+  <input id="endpoint" type="text" />
+  <label>接管最小文件大小 (MB，0 表示全部接管)</label>
+  <input id="minSizeMb" type="number" min="0" max="10000" />
+  <button id="save">保存配置</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

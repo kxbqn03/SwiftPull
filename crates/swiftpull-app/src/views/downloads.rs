@@ -33,6 +33,13 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
     let max_concurrent = app.snapshot.config.max_concurrent_tasks;
     let smart_routing = app.snapshot.config.smart_routing;
     let auto_categorize = app.snapshot.config.auto_categorize;
+    let game_mode_active = app.snapshot.game_mode_active;
+    let speed_limit = app.snapshot.config.speed_limit_kbps;
+    let delete_with_files = app.delete_with_files;
+    let selected_task = app
+        .selected_task_id
+        .as_ref()
+        .and_then(|sid| app.snapshot.tasks.iter().find(|t| &t.id == sid).cloned());
     let dark = app.dark_mode;
     let mat = app.glass_material;
     let tokens = theme_glass::tokens(dark, mat);
@@ -194,6 +201,61 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                                                 cx,
                                             );
                                         })),
+                                )
+                                .child(
+                                    Button::new("quick-game-mode")
+                                        .small()
+                                        .when(game_mode_active || speed_limit > 0, |b| b.primary())
+                                        .when(!game_mode_active && speed_limit == 0, |b| b.ghost())
+                                        .icon(IconName::Zap)
+                                        .label(if game_mode_active {
+                                            "游戏限速中".to_string()
+                                        } else if speed_limit > 0 {
+                                            format!("限速 {}K/s", speed_limit)
+                                        } else {
+                                            "全速模式".to_string()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let active = this.snapshot.game_mode_active
+                                                || this.snapshot.config.speed_limit_kbps > 0;
+                                            if active {
+                                                let _ = this.controller.set_speed_limit_quick(0, false);
+                                                this.notify_msg("已恢复全速下载（不限速）", false, cx);
+                                            } else {
+                                                let lim = this.controller.config().game_mode_limit_kbps;
+                                                let _ = this.controller.set_speed_limit_quick(lim, true);
+                                                this.notify_msg(
+                                                    format!("已开启游戏限速模式（上限 {lim} KB/s）"),
+                                                    false,
+                                                    cx,
+                                                );
+                                            }
+                                            this.snapshot = this.controller.snapshot();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("quick-del-mode")
+                                        .small()
+                                        .when(delete_with_files, |b| b.outline())
+                                        .when(!delete_with_files, |b| b.ghost())
+                                        .label(if delete_with_files {
+                                            "删除: 连文件删"
+                                        } else {
+                                            "删除: 仅删记录"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.delete_with_files = !this.delete_with_files;
+                                            this.notify_msg(
+                                                if this.delete_with_files {
+                                                    "删除任务时将同时清理本地文件"
+                                                } else {
+                                                    "删除任务时仅移除记录（保留本地文件）"
+                                                },
+                                                false,
+                                                cx,
+                                            );
+                                        })),
                                 ),
                         ),
                 ),
@@ -319,63 +381,74 @@ pub fn render(app: &mut SwiftPullApp, cx: &mut Context<SwiftPullApp>) -> impl In
                         .child(div().w(px(190.)).child(Input::new(&app.search_input))),
                 ),
         )
-        // Task List / Refined Empty State
+        // Main area: Task List + optional right-side Task Detail Slide-Over Drawer
         .child(
-            v_flex()
-                .id("task-list-scroll")
+            h_flex()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .gap_2p5()
-                .when(is_empty, |el| {
-                    el.child(
-                        theme_glass::glass_card(dark, mat)
-                            .w_full()
-                            .py_12()
-                            .gap_3()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w(px(48.))
-                                    .h(px(48.))
-                                    .flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .id("task-list-scroll")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_y_scroll()
+                        .gap_2p5()
+                        .when(is_empty, |el| {
+                            el.child(
+                                theme_glass::glass_card(dark, mat)
+                                    .w_full()
+                                    .py_12()
+                                    .gap_3()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_2xl()
-                                    .border_1()
-                                    .border_color(tokens.border_active)
-                                    .bg(tokens.accent_start.opacity(0.12))
-                                    .text_color(tokens.accent_start)
-                                    .child(IconName::Sparkles),
+                                    .child(
+                                        div()
+                                            .w(px(48.))
+                                            .h(px(48.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_2xl()
+                                            .border_1()
+                                            .border_color(tokens.border_active)
+                                            .bg(tokens.accent_start.opacity(0.12))
+                                            .text_color(tokens.accent_start)
+                                            .child(IconName::Sparkles),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("智能调度引擎已就绪（支持直接拖放 .torrent / .txt 文件）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("在上方粘贴任意链接（支持多行批量）、magnet: 磁力、.torrent、.m3u8、HuggingFace 或网盘分享文字，自动选最优引擎并排队下载"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .pt_1()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .justify_center()
+                                            .child(Tag::info().outline().child("HTTP / HLS m3u8 · 128T"))
+                                            .child(Tag::info().outline().child("BT / 磁力 · 100+ Tracker"))
+                                            .child(Tag::info().outline().child("GitHub & HuggingFace 加速"))
+                                            .child(Tag::info().outline().child("五大网盘 · 换链无损续传"))
+                                            .child(Tag::info().outline().child("Steam 双轨实时遥测")),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("智能调度引擎已就绪"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("在上方粘贴任意链接（支持多行批量）、magnet: 磁力、.torrent 种子、thunder:// 或网盘分享文字，自动选最优引擎、分类归档并排队并行下载"),
-                            )
-                            .child(
-                                h_flex()
-                                    .pt_1()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .justify_center()
-                                    .child(Tag::info().outline().child("HTTP / HTTPS · 128T"))
-                                    .child(Tag::info().outline().child("BT / 磁力 · Aria2 DHT"))
-                                    .child(Tag::info().outline().child("GitHub · 双路竞速"))
-                                    .child(Tag::info().outline().child("五大网盘 · 直连 AIMD"))
-                                    .child(Tag::info().outline().child("故障自动切换引擎")),
-                            ),
-                    )
-                })
-                .children(task_cards),
+                        })
+                        .children(task_cards),
+                )
+                .when_some(selected_task, |el, sel| {
+                    el.child(render_detail_drawer(app, sel, dark, mat, cx))
+                }),
         )
 }
 
@@ -410,6 +483,8 @@ fn render_task_card(
     let task_id_pri = task.id.clone();
     let task_id_now = task.id.clone();
     let task_id_del = task.id.clone();
+    let task_id_detail = task.id.clone();
+    let is_dead_magnet = task.is_dead_magnet;
     let save_dir = task.save_dir.clone();
     let folder_hint = save_dir
         .file_name()
@@ -509,7 +584,8 @@ fn render_task_card(
                                                 .child(task.filename.clone()),
                                         )
                                         .child(status_tag)
-                                        .child(Tag::secondary().outline().child(task.backend.short_label())),
+                                        .child(Tag::secondary().outline().child(task.backend.short_label()))
+                                        .when(is_dead_magnet, |el| el.child(Tag::warning().child("疑似断种"))),
                                 )
                                 .when_some(task.route_reason.clone(), |el, reason| {
                                     el.child(
@@ -573,6 +649,16 @@ fn render_task_card(
                                             })),
                                     )
                                 })
+                                .child(
+                                    Button::new(SharedString::from(format!("act-det-{}", task.id)))
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::FileText)
+                                        .label("详情")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_task_detail(task_id_detail.clone(), window, cx);
+                                        })),
+                                )
                                 .child(
                                     Button::new(SharedString::from(format!("act-dir-{}", task.id)))
                                         .ghost()
@@ -847,4 +933,238 @@ fn render_task_card(
             |el, t| el.opacity(0.25 + 0.75 * t).mt(px((1.0 - t) * 8.0)),
         )
         .into_any_element()
+}
+
+fn render_detail_drawer(
+    app: &mut SwiftPullApp,
+    task: DownloadTask,
+    dark: bool,
+    mat: GlassMaterial,
+    cx: &mut Context<SwiftPullApp>,
+) -> impl IntoElement {
+    let tid = task.id.clone();
+    let tid_swap = tid.clone();
+    let tid_sha = tid.clone();
+    let tid_bt = tid.clone();
+    let tid_seq = tid.clone();
+    let is_bt = task.origin == SourceOrigin::BitTorrent || task.category == TaskCategory::Torrent;
+    let bt_seq = task.bt_sequential;
+    let bt_files = app.detail_bt_files.clone();
+    let bt_peers = app.detail_bt_peers.clone();
+    let sha256 = app.detail_sha256.clone();
+    let queues = app.snapshot.config.queues.clone();
+    let cur_q = task.queue_id.clone();
+
+    theme_glass::glass_card(dark, mat)
+        .id("task-detail-drawer")
+        .w(px(340.))
+        .h_full()
+        .flex_shrink_0()
+        .overflow_y_scroll()
+        .gap_2p5()
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .child("任务详情与高级控制"),
+                )
+                .child(
+                    Button::new("det-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selected_task_id = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(task.filename.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("保存路径: {}", task.save_dir.to_string_lossy())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(format!("原始链接: {}", task.url)),
+                ),
+        )
+        // Queue Switcher
+        .child(
+            h_flex()
+                .gap_1p5()
+                .flex_wrap()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("所属队列:"),
+                )
+                .children(queues.into_iter().map(|q| {
+                    let active = q.id == cur_q;
+                    let qid = q.id.clone();
+                    let tid_q = tid.clone();
+                    Button::new(SharedString::from(format!("det-q-{qid}")))
+                        .xsmall()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .label(q.name)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.controller.set_task_queue(&tid_q, qid.clone());
+                            this.snapshot = this.controller.snapshot();
+                            this.notify_msg("已切换任务所属队列", false, cx);
+                        }))
+                })),
+        )
+        // Expired Direct-Link Hot-Swap
+        .child(
+            theme_glass::glass_well(dark, mat)
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("过期直链无损换链续传"),
+                )
+                .child(Input::new(&app.detail_replace_url_input))
+                .child(
+                    Button::new("det-swap-url")
+                        .primary()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("替换链接并保留进度续传")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.replace_selected_task_url_ui(tid_swap.clone(), window, cx);
+                        })),
+                ),
+        )
+        // SHA-256 Local File Verification
+        .child(
+            theme_glass::glass_well(dark, mat)
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("本地文件 SHA-256 校验"),
+                        )
+                        .child(
+                            Button::new("det-calc-sha")
+                                .outline()
+                                .xsmall()
+                                .label("立即计算")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.compute_task_sha256_ui(tid_sha.clone(), window, cx);
+                                })),
+                        ),
+                )
+                .when_some(sha256, |el, h| {
+                    let h_cp = h.clone();
+                    el.child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().text_xs().truncate().child(h))
+                            .child(
+                                Button::new("det-copy-sha")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_to_clipboard(&h_cp, "SHA-256", cx);
+                                    })),
+                            ),
+                    )
+                }),
+        )
+        // BT Controls: Sequential + File List + Live Peers
+        .when(is_bt, |el| {
+            el.child(
+                theme_glass::glass_well(dark, mat)
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("BT 文件与节点 ({} 文件 / {} 节点)", bt_files.len(), bt_peers.len())),
+                            )
+                            .child(
+                                Button::new("det-bt-refresh")
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.refresh_bt_detail_ui(tid_bt.clone(), window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("det-bt-seq")
+                            .small()
+                            .when(bt_seq, |b| b.primary())
+                            .when(!bt_seq, |b| b.outline())
+                            .label(if bt_seq {
+                                "顺序下载 (边下边播): 已开启"
+                            } else {
+                                "开启顺序下载 (优先首尾片)"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_bt_sequential_ui(tid_seq.clone(), !bt_seq, window, cx);
+                            })),
+                    )
+                    .children(bt_files.into_iter().take(12).map(|f| {
+                        let name = std::path::Path::new(&f.path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or(f.path);
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(format!(
+                                "#{} {} ({})",
+                                f.index,
+                                name,
+                                format_bytes(f.length)
+                            ))
+                    }))
+                    .children(bt_peers.into_iter().take(8).map(|p| {
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(format!(
+                                "{}:{} · ↓{} ↑{}{}",
+                                p.ip,
+                                p.port,
+                                format_speed(p.download_speed),
+                                format_speed(p.upload_speed),
+                                if p.seeder { " [做种]" } else { "" }
+                            ))
+                    })),
+            )
+        })
 }

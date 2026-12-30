@@ -18,4 +18,5 @@ sha2.workspace = true
 storage.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+winreg.workspace = true
 zip.workspace = true

@@ -1,3 +1,4 @@
+pub mod extras;
 pub mod qr_login;
 pub mod share;
 
@@ -389,6 +390,8 @@ pub async fn smart_resolve(
     let is_gh = is_github_release_url(trimmed);
     let mirror_urls = if is_gh {
         build_github_mirrors(trimmed, github_mirrors)
+    } else if core_model::is_huggingface_url(trimmed) {
+        extras::build_huggingface_mirrors(trimmed)
     } else {
         Vec::new()
     };
